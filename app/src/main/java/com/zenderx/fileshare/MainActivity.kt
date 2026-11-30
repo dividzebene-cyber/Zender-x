@@ -2,27 +2,37 @@ package com.zenderx.fileshare
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.net.NetworkInfo
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
-import android.net.wifi.p2p.WifiP2pDeviceList
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.StatFs
 import android.provider.MediaStore
-import android.provider.OpenableColumns
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
+import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -31,656 +41,838 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.IOException
-import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import kotlin.concurrent.thread
+import java.util.Locale
+import java.util.concurrent.Executors
 
-class MainActivity : AppCompatActivity(),
-    WifiP2pManager.PeerListListener,
-    WifiP2pManager.ConnectionInfoListener {
+data class ShareItem(
+    val title: String,
+    val sizeBytes: Long,
+    val mimeType: String,
+    val uri: Uri?,
+    val filePath: String?,
+    val isApp: Boolean = false
+)
 
-    private data class OutgoingFileItem(
-        val uri: Uri,
-        val name: String,
-        val size: Long,
-        val mimeType: String
-    )
+class MainActivity : AppCompatActivity() {
 
-    private data class PendingDownload(
-        val outputStream: OutputStream,
-        val mediaUri: Uri? = null,
-        val fallbackFile: File? = null
-    )
+    private val ioExecutor = Executors.newCachedThreadPool()
+    private val transferPort = 8988
 
-    private lateinit var manager: WifiP2pManager
-    private lateinit var channel: WifiP2pManager.Channel
-    private lateinit var intentFilter: IntentFilter
-    private var receiver: BroadcastReceiver? = null
+    // Views from activity_main.xml
+    private lateinit var tvStorageInfo: TextView
+    private lateinit var btnQrConnect: Button
+    private lateinit var tabReceived: Button
+    private lateinit var tabApp: Button
+    private lateinit var tabVideo: Button
+    private lateinit var tabPhoto: Button
+    private lateinit var tabMusic: Button
+    private lateinit var tabFiles: Button
+    private lateinit var etSearch: EditText
+    private lateinit var tvStatus: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var connectionPanel: LinearLayout
+    private lateinit var tvConnectionHeader: TextView
+    private lateinit var btnClosePanel: Button
+    private lateinit var ivQrCode: ImageView
+    private lateinit var tvQrInfo: TextView
+    private lateinit var btnScanQr: Button
+    private lateinit var lvPeers: ListView
+    private lateinit var btnSend: Button
+    private lateinit var btnTransferCenter: Button
+    private lateinit var btnReceive: Button
+    private lateinit var lvItems: ListView
+
+    // Data & State
+    private var currentTab = "APP"
+    private val allTabItems = mutableListOf<ShareItem>()
+    private val filteredItems = mutableListOf<ShareItem>()
+    private val selectedItems = linkedMapOf<String, ShareItem>()
+    private lateinit var itemAdapter: ShareItemAdapter
 
     private val peers = mutableListOf<WifiP2pDevice>()
-    private val deviceNames = mutableListOf<String>()
-    private lateinit var peersAdapter: ArrayAdapter<String>
+    private lateinit var peerAdapter: ArrayAdapter<String>
 
-    private lateinit var tvStatus: TextView
-    private lateinit var tvTransferLog: TextView
-    private lateinit var progressBar: ProgressBar
-    private lateinit var lvPeers: ListView
+    private var wifiP2pManager: WifiP2pManager? = null
+    private var p2pChannel: WifiP2pManager.Channel? = null
+    private var p2pReceiver: BroadcastReceiver? = null
+    private var connectedHostAddress: String? = null
+    private var isGroupOwner = false
+    private var serverRunning = false
 
-    // false = ላኪ (Sender), true = ተቀባይ (Receiver)
-    private var isReceiverRole = false
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        updateStorageInfo()
+        loadItemsForTab(currentTab)
+    }
 
-    @Volatile
-    private var hostAddress: String? = null
-    private val port = 8988
-
-    // ፒከሩ ለዚህ ግንኙነት በራስ-ሰር አንድ ጊዜ ብቻ እንዲከፈት
-    private var hasLaunchedFilePicker = false
-
-    // ላኪ ሆኖ ተገናኝቷል (ከዚያ በኋላ "ላክ" ሲጫን ፒከሩ በቀጥታ ይከፈታል)
-    private var connectedAsSender = false
-
-    @Volatile
-    private var isSending = false
-
-    @Volatile
-    private var isServerRunning = false
-    private var serverSocket: ServerSocket? = null
-
-    private val pickMultipleFilesLauncher =
-        registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris: List<Uri> ->
-            if (uris.isEmpty()) {
-                tvTransferLog.text = "ምንም ፋይል አልተመረጠም። ለመላክ 'ላክ' ይጫኑ"
-                return@registerForActivityResult
+    private val qrScanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val scanResult = result.data?.getStringExtra("SCAN_RESULT")
+                ?: result.data?.getStringExtra("result")
+            if (!scanResult.isNullOrBlank()) {
+                handleScannedQrData(scanResult)
             }
-
-            val validFiles = uris.mapNotNull { uri ->
-                val name = sanitizeFileName(getFileName(uri))
-                val size = getFileSize(uri)
-                val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-                if (size > 0L) {
-                    OutgoingFileItem(uri, name, size, mime)
-                } else {
-                    null
-                }
-            }
-
-            val skippedCount = uris.size - validFiles.size
-            if (skippedCount > 0) {
-                Toast.makeText(
-                    this,
-                    "$skippedCount ባዶ ወይም መጠኑ ያልታወቀ ፋይል ተዘሏል",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-
-            if (validFiles.isEmpty()) {
-                tvTransferLog.text = "መላክ የሚቻል (መጠኑ ከ 0 በላይ የሆነ) ፋይል አልተገኘም"
-                return@registerForActivityResult
-            }
-
-            sendValidFilesQueue(validFiles)
         }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
+        try {
+            setContentView(R.layout.activity_main)
+            bindViews()
+            setupAdapters()
+            setupListeners()
+            setupWifiDirect()
+            requestNeededPermissions()
+            updateStorageInfo()
+            generateSimpleDeviceQr()
+            loadItemsForTab("APP")
+            updateStatus("Ready — Select files/apps or tap Send / Receive below")
+        } catch (ex: Exception) {
+            Toast.makeText(this, "Startup error: ${ex.message}", Toast.LENGTH_LONG).show()
+        }
+    }
 
+    private fun bindViews() {
+        tvStorageInfo = findViewById(R.id.tvStorageInfo)
+        btnQrConnect = findViewById(R.id.btnQrConnect)
+        tabReceived = findViewById(R.id.tabReceived)
+        tabApp = findViewById(R.id.tabApp)
+        tabVideo = findViewById(R.id.tabVideo)
+        tabPhoto = findViewById(R.id.tabPhoto)
+        tabMusic = findViewById(R.id.tabMusic)
+        tabFiles = findViewById(R.id.tabFiles)
+        etSearch = findViewById(R.id.etSearch)
         tvStatus = findViewById(R.id.tvStatus)
-        tvTransferLog = findViewById(R.id.tvTransferLog)
         progressBar = findViewById(R.id.progressBar)
+        connectionPanel = findViewById(R.id.connectionPanel)
+        tvConnectionHeader = findViewById(R.id.tvConnectionHeader)
+        btnClosePanel = findViewById(R.id.btnClosePanel)
+        ivQrCode = findViewById(R.id.ivQrCode)
+        tvQrInfo = findViewById(R.id.tvQrInfo)
+        btnScanQr = findViewById(R.id.btnScanQr)
         lvPeers = findViewById(R.id.lvPeers)
+        btnSend = findViewById(R.id.btnSend)
+        btnTransferCenter = findViewById(R.id.btnTransferCenter)
+        btnReceive = findViewById(R.id.btnReceive)
+        lvItems = findViewById(R.id.lvItems)
+    }
 
-        peersAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, deviceNames)
-        lvPeers.adapter = peersAdapter
+    private fun setupAdapters() {
+        itemAdapter = ShareItemAdapter(this, filteredItems)
+        lvItems.adapter = itemAdapter
 
-        manager = getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
-        channel = manager.initialize(this, mainLooper, null)
+        peerAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, mutableListOf())
+        lvPeers.adapter = peerAdapter
+    }
 
-        setupIntentFilter()
-        requestAppPermissions()
+    private fun setupListeners() {
+        val tabMap = mapOf(
+            "RECEIVED" to tabReceived,
+            "APP" to tabApp,
+            "VIDEO" to tabVideo,
+            "PHOTO" to tabPhoto,
+            "MUSIC" to tabMusic,
+            "FILES" to tabFiles
+        )
 
-        findViewById<Button>(R.id.btnReceive).setOnClickListener {
-            isReceiverRole = true
-            connectedAsSender = false
-            hasLaunchedFilePicker = false
-            startRadarDiscovery()
-            tvStatus.text = "ለመቀበል ዝግጁ ነው... ላኪው ስልክ እንዲመርጥዎ በመጠበቅ ላይ"
+        tabMap.forEach { (tabName, button) ->
+            button.setOnClickListener {
+                currentTab = tabName
+                highlightActiveTab(tabMap, tabName)
+                loadItemsForTab(tabName)
+            }
+        }
+        highlightActiveTab(tabMap, "APP")
+
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                filterItems(s?.toString().orEmpty())
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        btnQrConnect.setOnClickListener {
+            toggleConnectionPanel(show = connectionPanel.visibility != View.VISIBLE)
+            discoverPeers()
         }
 
-        findViewById<Button>(R.id.btnSend).setOnClickListener {
-            isReceiverRole = false
-            if (connectedAsSender && hostAddress != null) {
-                // አስቀድሞ ተገናኝቷል፤ ተጨማሪ ፋይል ለመላክ ፒከሩን በቀጥታ ክፈት
-                pickMultipleFilesLauncher.launch("*/*")
-            } else {
-                hasLaunchedFilePicker = false
-                startRadarDiscovery()
-                tvStatus.text = "በአቅራቢያ ያሉ ስልኮችን በመፈለግ ላይ..."
+        btnClosePanel.setOnClickListener {
+            toggleConnectionPanel(show = false)
+        }
+
+        btnScanQr.setOnClickListener {
+            startQrScanner()
+        }
+
+        btnTransferCenter.setOnClickListener {
+            showSendReceiveChooserDialog()
+        }
+
+        btnSend.setOnClickListener {
+            if (selectedItems.isEmpty()) {
+                Toast.makeText(this, "Select at least one file or app first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
             }
+            val targetIp = connectedHostAddress
+            if (targetIp != null) {
+                sendSelectedFilesToPeer(targetIp)
+            } else {
+                toggleConnectionPanel(show = true)
+                discoverPeers()
+                Toast.makeText(
+                    this,
+                    "Connect to receiver via QR or peer list, then tap SEND (${selectedItems.size})",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
+        btnReceive.setOnClickListener {
+            startReceiveServerIfNeeded()
+            toggleConnectionPanel(show = true)
+            discoverPeers()
+            updateStatus("Receive mode active — Waiting for sender or QR connection...")
+        }
+
+        lvItems.setOnItemClickListener { _, _, position, _ ->
+            if (position !in filteredItems.indices) return@setOnItemClickListener
+            val item = filteredItems[position]
+            if (currentTab == "RECEIVED") {
+                openReceivedItem(item)
+            } else {
+                toggleItemSelection(item)
+            }
+        }
+
+        lvItems.setOnItemLongClickListener { _, _, position, _ ->
+            if (position !in filteredItems.indices) return@setOnItemLongClickListener true
+            openReceivedItem(filteredItems[position])
+            true
         }
 
         lvPeers.setOnItemClickListener { _, _, position, _ ->
             if (position in peers.indices) {
-                hasLaunchedFilePicker = false
-                connectToDevice(peers[position])
+                connectToPeer(peers[position])
             }
         }
     }
 
-    private fun setupIntentFilter() {
-        intentFilter = IntentFilter().apply {
-            addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+    private fun highlightActiveTab(tabMap: Map<String, Button>, activeKey: String) {
+        tabMap.forEach { (key, btn) ->
+            btn.setBackgroundColor(
+                Color.parseColor(if (key == activeKey) "#10B981" else "#0A5936")
+            )
+        }
+    }
+
+    private fun toggleConnectionPanel(show: Boolean) {
+        connectionPanel.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    private fun showSendReceiveChooserDialog() {
+        val options = arrayOf("Send selected files (${selectedItems.size})", "Receive files (Open receiver & QR)", "Scan QR Code")
+        AlertDialog.Builder(this)
+            .setTitle("ZenderX Transfer")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> btnSend.performClick()
+                    1 -> btnReceive.performClick()
+                    2 -> startQrScanner()
+                }
+            }
+            .show()
+    }
+
+    private fun toggleItemSelection(item: ShareItem) {
+        val key = item.filePath ?: item.uri?.toString() ?: item.title
+        if (selectedItems.containsKey(key)) {
+            selectedItems.remove(key)
+        } else {
+            selectedItems[key] = item
+        }
+        btnSend.text = "SEND (${selectedItems.size})"
+        itemAdapter.notifyDataSetChanged()
+    }
+
+    private fun openReceivedItem(item: ShareItem) {
+        try {
+            val targetUri: Uri? = when {
+                !item.filePath.isNullOrBlank() -> {
+                    val f = File(item.filePath)
+                    if (f.exists()) {
+                        FileProvider.getUriForFile(
+                            this,
+                            "${packageName}.fileprovider",
+                            f
+                        )
+                    } else item.uri
+                }
+                else -> item.uri
+            }
+
+            if (targetUri == null) {
+                Toast.makeText(this, "Cannot open file", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(targetUri, item.mimeType.ifBlank { "*/*" })
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(Intent.createChooser(intent, "Open with"))
+        } catch (ex: Exception) {
+            Toast.makeText(this, "No app found to open: ${ex.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun updateStorageInfo() {
+        try {
+            val stat = StatFs(Environment.getExternalStorageDirectory().path)
+            val totalBytes = stat.blockCountLong * stat.blockSizeLong
+            val freeBytes = stat.availableBlocksLong * stat.blockSizeLong
+            val gb = 1024.0 * 1024.0 * 1024.0
+            val freeGb = String.format(Locale.US, "%.1f", freeBytes / gb)
+            val totalGb = String.format(Locale.US, "%.1f", totalBytes / gb)
+            tvStorageInfo.text = "Free: $freeGb / $totalGb GB"
+        } catch (_: Exception) {
+            tvStorageInfo.text = "Storage: Ready"
+        }
+    }
+
+    private fun formatSize(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        val kb = 1024.0
+        val mb = kb * 1024.0
+        val gb = mb * 1024.0
+        return when {
+            bytes >= gb -> String.format(Locale.US, "%.2f GB", bytes / gb)
+            bytes >= mb -> String.format(Locale.US, "%.1f MB", bytes / mb)
+            bytes >= kb -> String.format(Locale.US, "%.0f KB", bytes / kb)
+            else -> "$bytes B"
+        }
+    }
+
+    private fun loadItemsForTab(tab: String) {
+        ioExecutor.execute {
+            val loaded = mutableListOf<ShareItem>()
+            try {
+                when (tab) {
+                    "RECEIVED" -> loadReceivedItems(loaded)
+                    "APP" -> loadInstalledApps(loaded)
+                    "VIDEO" -> loadMediaItems(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video/*", loaded)
+                    "PHOTO" -> loadMediaItems(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*", loaded)
+                    "MUSIC" -> loadMediaItems(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio/*", loaded)
+                    "FILES" -> loadMediaItems(MediaStore.Files.getContentUri("external"), "*/*", loaded)
+                }
+            } catch (ex: Exception) {
+                runOnUiThread {
+                    updateStatus("Load info (${tab}): ${ex.message}")
+                }
+            }
+
+            runOnUiThread {
+                allTabItems.clear()
+                allTabItems.addAll(loaded)
+                filterItems(etSearch.text?.toString().orEmpty())
+            }
+        }
+    }
+
+    private fun loadInstalledApps(out: MutableList<ShareItem>) {
+        val pm = packageManager
+        val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstalledApplications(0)
+        }
+
+        for (appInfo in packages) {
+            val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            if (isSystem) continue
+            val label = pm.getApplicationLabel(appInfo)?.toString() ?: appInfo.packageName
+            val apkPath = appInfo.sourceDir ?: continue
+            val apkFile = File(apkPath)
+            if (!apkFile.exists()) continue
+            out.add(
+                ShareItem(
+                    title = "$label (${appInfo.packageName})",
+                    sizeBytes = apkFile.length(),
+                    mimeType = "application/vnd.android.package-archive",
+                    uri = null,
+                    filePath = apkFile.absolutePath,
+                    isApp = true
+                )
+            )
+        }
+        out.sortBy { it.title.lowercase(Locale.US) }
+    }
+
+    private fun loadMediaItems(collectionUri: Uri, defaultMime: String, out: MutableList<ShareItem>) {
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.DATA
+        )
+        contentResolver.query(collectionUri, projection, null, null, "${MediaStore.MediaColumns.DATE_ADDED} DESC")
+            ?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                val dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val name = cursor.getString(nameCol) ?: "File_$id"
+                    val size = cursor.getLong(sizeCol)
+                    val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: defaultMime else defaultMime
+                    val path = if (dataCol >= 0) cursor.getString(dataCol) else null
+                    val contentUri = Uri.withAppendedPath(collectionUri, id.toString())
+                    out.add(ShareItem(name, size, mime, contentUri, path))
+                }
+            }
+    }
+
+    private fun loadReceivedItems(out: MutableList<ShareItem>) {
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "ZenderX"
+        )
+        if (dir.exists() && dir.isDirectory) {
+            dir.listFiles()?.sortedByDescending { it.lastModified() }?.forEach { file ->
+                if (file.isFile) {
+                    out.add(
+                        ShareItem(
+                            title = file.name,
+                            sizeBytes = file.length(),
+                            mimeType = guessMimeType(file.name),
+                            uri = Uri.fromFile(file),
+                            filePath = file.absolutePath
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun guessMimeType(fileName: String): String {
+        val lower = fileName.lowercase(Locale.US)
+        return when {
+            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".avi") -> "video/*"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") -> "image/*"
+            lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".wav") -> "audio/*"
+            lower.endsWith(".apk") -> "application/vnd.android.package-archive"
+            lower.endsWith(".pdf") -> "application/pdf"
+            else -> "*/*"
+        }
+    }
+
+    private fun filterItems(query: String) {
+        val q = query.trim().lowercase(Locale.US)
+        filteredItems.clear()
+        if (q.isEmpty()) {
+            filteredItems.addAll(allTabItems)
+        } else {
+            filteredItems.addAll(allTabItems.filter { it.title.lowercase(Locale.US).contains(q) })
+        }
+        itemAdapter.notifyDataSetChanged()
+    }
+
+    private fun generateSimpleDeviceQr() {
+        val deviceName = Build.MODEL ?: "ZenderX-Device"
+        val payload = "ZENDERX_P2P|$deviceName|$transferPort"
+        tvQrInfo.text = "Device: $deviceName (Port $transferPort)"
+
+        val size = 240
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.WHITE)
+
+        val hash = payload.hashCode()
+        val cells = 15
+        val cellSize = size / cells
+        for (r in 0 until cells) {
+            for (c in 0 until cells) {
+                val isFinder = (r < 3 && c < 3) || (r < 3 && c >= cells - 3) || (r >= cells - 3 && c < 3)
+                val bit = if (isFinder) {
+                    (r == 0 || r == 2 || c == 0 || c == 2 || (r == 1 && c == 1))
+                } else {
+                    (((hash + r * 31 + c * 17) ushr ((r + c) % 16)) and 1) == 1
+                }
+                if (bit) {
+                    for (py in 0 until cellSize) {
+                        for (px in 0 until cellSize) {
+                            val x = c * cellSize + px
+                            val y = r * cellSize + py
+                            if (x < size && y < size) bmp.setPixel(x, y, Color.BLACK)
+                        }
+                    }
+                }
+            }
+        }
+        ivQrCode.setImageBitmap(bmp)
+    }
+
+    private fun startQrScanner() {
+        try {
+            val intent = Intent("com.google.zxing.client.android.SCAN")
+            intent.putExtra("SCAN_MODE", "QR_CODE_MODE")
+            qrScanLauncher.launch(intent)
+        } catch (_: Exception) {
+            val manualInput = EditText(this).apply {
+                hint = "Enter peer IP or QR code text"
+            }
+            AlertDialog.Builder(this)
+                .setTitle("QR / Peer Connect")
+                .setMessage("Camera QR scanner app not installed. Enter peer IP/code or pick a discovered Wi-Fi Direct peer:")
+                .setView(manualInput)
+                .setPositiveButton("Connect") { _, _ ->
+                    val text = manualInput.text?.toString().orEmpty()
+                    if (text.isNotBlank()) handleScannedQrData(text)
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
+    }
+
+    private fun handleScannedQrData(raw: String) {
+        updateStatus("QR scanned: $raw")
+        val parts = raw.split("|")
+        if (parts.size >= 2 && parts[0] == "ZENDERX_P2P") {
+            tvConnectionHeader.text = "Target: ${parts[1]}"
+        }
+        discoverPeers()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun setupWifiDirect() {
+        wifiP2pManager = getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+        p2pChannel = wifiP2pManager?.initialize(this, mainLooper, null)
+
+        val filter = IntentFilter().apply {
             addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
         }
-    }
 
-    private fun hasPeerPermissions(): Boolean {
-        val locOk = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!locOk) return false
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val nearbyOk = ContextCompat.checkSelfPermission(
-                this, Manifest.permission.NEARBY_WIFI_DEVICES
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!nearbyOk) return false
-        }
-        return true
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun startRadarDiscovery() {
-        if (!hasPeerPermissions()) {
-            requestAppPermissions()
-            tvStatus.text = "እባክዎ የሚያስፈልጉ ፈቃዶችን ይፍቀዱ"
-            return
-        }
-        manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                Toast.makeText(this@MainActivity, "ራዳር ተጀምሯል", Toast.LENGTH_SHORT).show()
-            }
-
-            override fun onFailure(reason: Int) {
-                tvStatus.text = "ዋይፋይ እና ሎኬሽን መብራታቸውን ያረጋግጡ (ኮድ: $reason)"
-            }
-        })
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun connectToDevice(device: WifiP2pDevice) {
-        if (!hasPeerPermissions()) {
-            requestAppPermissions()
-            return
-        }
-        val config = WifiP2pConfig().apply {
-            deviceAddress = device.deviceAddress
-            groupOwnerIntent = if (isReceiverRole) 15 else 0
-        }
-        tvStatus.text = "ከ ${device.deviceName} ጋር በመገናኘት ላይ..."
-
-        manager.connect(channel, config, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                // onConnectionInfoAvailable ውጤቱን ይመልሳል
-            }
-
-            override fun onFailure(reason: Int) {
-                Toast.makeText(
-                    this@MainActivity,
-                    "መገናኘት አልተቻለም (ኮድ: $reason)",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        })
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun resetP2pGroupAndRetry(message: String) {
-        hasLaunchedFilePicker = false
-        connectedAsSender = false
-        hostAddress = null
-        tvStatus.text = message
-        manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                startRadarDiscovery()
-            }
-
-            override fun onFailure(reason: Int) {
-                // ቡድን ባይኖርም ራዳሩን እንደገና መሞከር ይቻላል
-            }
-        })
-    }
-
-    override fun onPeersAvailable(peerList: WifiP2pDeviceList) {
-        peers.clear()
-        deviceNames.clear()
-        peers.addAll(peerList.deviceList)
-
-        for (device in peers) {
-            deviceNames.add("${device.deviceName} (${device.deviceAddress})")
-        }
-        peersAdapter.notifyDataSetChanged()
-
-        if (peers.isEmpty()) {
-            tvStatus.text = "ምንም ስልክ አልተገኘም... ሁለቱም ስልኮች ZenderX መክፈታቸውን ያረጋግጡ"
-        }
-    }
-
-    override fun onConnectionInfoAvailable(info: WifiP2pInfo) {
-        if (!info.groupFormed || info.groupOwnerAddress == null) return
-
-        // Group owner ሚና ከተጠቃሚው ሚና ጋር መጣጣሙን ማረጋገጥ
-        if (info.isGroupOwner != isReceiverRole) {
-            resetP2pGroupAndRetry(
-                "የGroup Owner ሚና አልተሳካም (ሚና ተገለባብጧል)። ግንኙነቱ ተቋርጦ እንደገና በመሞከር ላይ..."
-            )
-            return
-        }
-
-        hostAddress = info.groupOwnerAddress.hostAddress
-        tvStatus.text = "ተገናኝቷል (Role: ${if (isReceiverRole) "Receiver/Owner" else "Sender/Client"})"
-
-        if (isReceiverRole) {
-            connectedAsSender = false
-            ensureFileReceiverServerRunning()
-        } else {
-            connectedAsSender = true
-            if (!hasLaunchedFilePicker) {
-                hasLaunchedFilePicker = true
-                Toast.makeText(this, "ተገናኝቷል! የሚላኩ ፋይሎችን ይምረጡ", Toast.LENGTH_LONG).show()
-                pickMultipleFilesLauncher.launch("*/*")
-            }
-        }
-    }
-
-    @Synchronized
-    private fun ensureFileReceiverServerRunning() {
-        if (isServerRunning) return
-        isServerRunning = true
-
-        thread(name = "ZenderX-Receiver") {
-            try {
-                val ss = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(port))
-                }
-                serverSocket = ss
-                runOnUiThread {
-                    tvTransferLog.text = "ፋይል በመጠበቅ ላይ (Port $port)..."
-                }
-
-                while (isServerRunning && !ss.isClosed) {
-                    val client = ss.accept()
-                    try {
-                        handleIncomingClient(client)
-                    } catch (e: Exception) {
-                        // አንድ ማስተላለፍ ቢከሽፍ ሰርቨሩ መስራቱን ይቀጥላል
-                        runOnUiThread {
-                            tvTransferLog.text = "የመቀበል ስህተት፦ ${e.message}"
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                if (isServerRunning) {
-                    runOnUiThread {
-                        tvTransferLog.text = "የሰርቨር ስህተት፦ ${e.message}"
-                    }
-                }
-            } finally {
-                isServerRunning = false
-                try {
-                    serverSocket?.close()
-                } catch (_: Exception) {
-                }
-                serverSocket = null
-            }
-        }
-    }
-
-    private fun handleIncomingClient(client: Socket) {
-        client.use { socket ->
-            val dataInput = DataInputStream(BufferedInputStream(socket.getInputStream()))
-            val fileCount = dataInput.readInt().coerceAtLeast(0)
-
-            for (i in 0 until fileCount) {
-                val fileName = sanitizeFileName(dataInput.readUTF())
-                val fileSize = dataInput.readLong()
-                val mimeType = dataInput.readUTF().ifBlank { "application/octet-stream" }
-
-                if (fileSize <= 0L) {
-                    runOnUiThread {
-                        tvTransferLog.text = "መጠኑ 0 ወይም ያልታወቀ ፋይል ተዘሏል፦ $fileName"
-                    }
-                    continue
-                }
-
-                val targetName = "ZenderX_$fileName"
-                val pending = createPendingDownload(targetName, mimeType)
-                if (pending == null) {
-                    runOnUiThread {
-                        tvTransferLog.text = "ፋይል ለመክፈት አልተቻለም፦ $targetName"
-                    }
-                    return
-                }
-
-                runOnUiThread {
-                    progressBar.visibility = View.VISIBLE
-                    progressBar.progress = 0
-                    tvTransferLog.text = "በመቀበል ላይ (${i + 1}/$fileCount)፦ $fileName"
-                }
-
-                var remaining = fileSize
-                var totalRead = 0L
-                var lastPercent = -1
-                var ioError: Exception? = null
-
-                try {
-                    pending.outputStream.use { out ->
-                        val buffer = ByteArray(65536)
-                        while (remaining > 0L) {
-                            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                            val bytesRead = dataInput.read(buffer, 0, toRead)
-                            if (bytesRead == -1) {
-                                break
-                            }
-                            out.write(buffer, 0, bytesRead)
-                            remaining -= bytesRead
-                            totalRead += bytesRead
-
-                            val percent = ((totalRead * 100L) / fileSize).toInt().coerceIn(0, 100)
-                            if (percent != lastPercent) {
-                                lastPercent = percent
-                                runOnUiThread { progressBar.progress = percent }
-                            }
-                        }
-                        out.flush()
-                    }
-                } catch (e: IOException) {
-                    ioError = e
-                }
-
-                if (ioError != null || remaining > 0L) {
-                    discardPendingDownload(pending)
-                    runOnUiThread {
-                        progressBar.progress = 0
-                        tvTransferLog.text =
-                            "ማስተላለፉ በግማሽ ተቋርጧል ($fileName)፦ ቀሪ $remaining bytes"
-                    }
-                    return
-                }
-
-                // Stream ሙሉ በሙሉ ከተዘጋ በኋላ ብቻ IS_PENDING = 0 ይደረጋል
-                finalizePendingDownload(pending)
-                runOnUiThread {
-                    progressBar.progress = 100
-                    tvTransferLog.text = "ተቀብሏል (Downloads)፦ $targetName"
-                }
-            }
-        }
-    }
-
-    private fun createPendingDownload(displayName: String, mimeType: String): PendingDownload? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = contentResolver
-            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
-            val stream = resolver.openOutputStream(itemUri)
-            if (stream == null) {
-                resolver.delete(itemUri, null, null)
-                return null
-            }
-            PendingDownload(outputStream = stream, mediaUri = itemUri)
-        } else {
-            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (!downloadsDir.exists() && !downloadsDir.mkdirs()) return null
-            val outFile = File(downloadsDir, displayName)
-            PendingDownload(outputStream = FileOutputStream(outFile), fallbackFile = outFile)
-        }
-    }
-
-    private fun finalizePendingDownload(pending: PendingDownload) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            pending.mediaUri?.let { uri ->
-                val completedValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-                contentResolver.update(uri, completedValues, null, null)
-            }
-        }
-    }
-
-    private fun discardPendingDownload(pending: PendingDownload) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            pending.mediaUri?.let { uri ->
-                contentResolver.delete(uri, null, null)
-            }
-        } else {
-            pending.fallbackFile?.delete()
-        }
-    }
-
-    // ተቀባዩ ሰርቨር ገና ካልተከፈተ እንዲጠብቅ ብዙ ጊዜ ይሞክራል
-    private fun connectWithRetry(ip: String, attempts: Int = 3): Socket {
-        var lastError: IOException? = null
-        repeat(attempts) {
-            val s = Socket()
-            try {
-                s.connect(InetSocketAddress(ip, port), 5000)
-                return s
-            } catch (e: IOException) {
-                lastError = e
-                try {
-                    s.close()
-                } catch (_: Exception) {
-                }
-                Thread.sleep(1500)
-            }
-        }
-        throw lastError ?: IOException("መገናኘት አልተቻለም")
-    }
-
-    private fun sendValidFilesQueue(files: List<OutgoingFileItem>) {
-        val targetIp = hostAddress
-        if (targetIp.isNullOrBlank()) {
-            Toast.makeText(this, "የተቀባዩ አድራሻ አልተገኘም", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (isSending) {
-            Toast.makeText(this, "ሌላ ማስተላለፍ በሂደት ላይ ነው", Toast.LENGTH_SHORT).show()
-            return
-        }
-        isSending = true
-
-        thread(name = "ZenderX-Sender") {
-            try {
-                connectWithRetry(targetIp).use { socket ->
-                    val dataOutput = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
-
-                    dataOutput.writeInt(files.size)
-
-                    files.forEachIndexed { index, item ->
-                        dataOutput.writeUTF(item.name)
-                        dataOutput.writeLong(item.size)
-                        dataOutput.writeUTF(item.mimeType)
-
-                        runOnUiThread {
-                            progressBar.visibility = View.VISIBLE
-                            progressBar.progress = 0
-                            tvTransferLog.text = "በመላክ ላይ (${index + 1}/${files.size})፦ ${item.name}"
-                        }
-
-                        val input = contentResolver.openInputStream(item.uri)
-                            ?: throw IOException("ፋይሉን መክፈት አልተቻለም፦ ${item.name}")
-
-                        var totalSent = 0L
-                        var lastPercent = -1
-
-                        input.use { stream ->
-                            val buffer = ByteArray(65536)
-                            // ከተነገረው መጠን በላይ አያነብም
-                            while (totalSent < item.size) {
-                                val toRead = minOf(buffer.size.toLong(), item.size - totalSent).toInt()
-                                val bytesRead = stream.read(buffer, 0, toRead)
-                                if (bytesRead == -1) break
-                                dataOutput.write(buffer, 0, bytesRead)
-                                totalSent += bytesRead
-
-                                val percent = ((totalSent * 100L) / item.size).toInt().coerceIn(0, 100)
-                                if (percent != lastPercent) {
-                                    lastPercent = percent
-                                    runOnUiThread { progressBar.progress = percent }
-                                }
-                            }
-                        }
-
-                        if (totalSent < item.size) {
-                            throw IOException(
-                                "የፋይል ንባብ ተቋርጧል (${item.name})፦ $totalSent / ${item.size} bytes"
-                            )
-                        }
-                    }
-
-                    dataOutput.flush()
-                    runOnUiThread {
-                        progressBar.progress = 100
-                        tvTransferLog.text = "ሁሉም ${files.size} ፋይሎች ተልከዋል። ተጨማሪ ለመላክ 'ላክ' ይጫኑ"
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    tvTransferLog.text = "የመላክ ስህተት፦ ${e.message}"
-                }
-            } finally {
-                isSending = false
-            }
-        }
-    }
-
-    private fun sanitizeFileName(rawName: String): String {
-        return rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-    }
-
-    private fun getFileName(uri: Uri): String {
-        var name = "file_${System.currentTimeMillis()}"
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (cursor.moveToFirst() && nameIndex >= 0) {
-                val value = cursor.getString(nameIndex)
-                if (!value.isNullOrBlank()) name = value
-            }
-        }
-        return name
-    }
-
-    private fun getFileSize(uri: Uri): Long {
-        var size = -1L
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (cursor.moveToFirst() && sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
-                size = cursor.getLong(sizeIndex)
-            }
-        }
-        return size
-    }
-
-    private fun requestAppPermissions() {
-        val permissions = mutableListOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-            Manifest.permission.ACCESS_WIFI_STATE,
-            Manifest.permission.CHANGE_WIFI_STATE
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            permissions.add(Manifest.permission.READ_MEDIA_IMAGES)
-            permissions.add(Manifest.permission.READ_MEDIA_VIDEO)
-            permissions.add(Manifest.permission.READ_MEDIA_AUDIO)
-        } else {
-            permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-        ActivityCompat.requestPermissions(this, permissions.toTypedArray(), 101)
-    }
-
-    @SuppressLint("MissingPermission")
-    override fun onResume() {
-        super.onResume()
-        val br = object : BroadcastReceiver() {
-            @SuppressLint("MissingPermission")
+        p2pReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
-                    WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                        val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
-                        if (state == WifiP2pManager.WIFI_P2P_STATE_DISABLED) {
-                            tvStatus.text = "Wi-Fi ጠፍቷል፤ እባክዎ ያብሩት"
-                        }
-                    }
-
                     WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
-                        if (hasPeerPermissions()) {
-                            manager.requestPeers(channel, this@MainActivity)
+                        if (hasWifiDirectPermissions()) {
+                            wifiP2pManager?.requestPeers(p2pChannel) { peerList ->
+                                peers.clear()
+                                peers.addAll(peerList.deviceList)
+                                peerAdapter.clear()
+                                peerAdapter.addAll(peers.map { "${it.deviceName} (${it.deviceAddress})" })
+                                peerAdapter.notifyDataSetChanged()
+                            }
                         }
                     }
 
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                        @Suppress("DEPRECATION")
-                        val networkInfo =
-                            intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
-                        if (networkInfo?.isConnected == true) {
-                            manager.requestConnectionInfo(channel, this@MainActivity)
-                        } else {
-                            // ግንኙነት ተቋርጧል፤ ሁኔታውን አጽዳ
-                            hostAddress = null
-                            connectedAsSender = false
-                            hasLaunchedFilePicker = false
+                        wifiP2pManager?.requestConnectionInfo(p2pChannel) { info: WifiP2pInfo? ->
+                            if (info != null && info.groupFormed) {
+                                isGroupOwner = info.isGroupOwner
+                                connectedHostAddress = info.groupOwnerAddress?.hostAddress
+                                startReceiveServerIfNeeded()
+                                updateStatus("Connected! Role: ${if (isGroupOwner) "Host" else "Client"}")
+                            }
                         }
                     }
                 }
             }
         }
-        receiver = br
-        ContextCompat.registerReceiver(
-            this, br, intentFilter, ContextCompat.RECEIVER_NOT_EXPORTED
-        )
 
-        // broadcast ቢያመልጥ አሁን ያለውን ግንኙነት ራሳችን እንጠይቃለን
-        if (hasPeerPermissions()) {
-            manager.requestConnectionInfo(channel, this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(p2pReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(p2pReceiver, filter)
         }
     }
 
-    override fun onPause() {
-        super.onPause()
-        receiver?.let {
+    @SuppressLint("MissingPermission")
+    private fun discoverPeers() {
+        if (!hasWifiDirectPermissions()) {
+            requestNeededPermissions()
+            return
+        }
+        wifiP2pManager?.discoverPeers(p2pChannel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                updateStatus("Scanning nearby ZenderX / Wi-Fi Direct devices...")
+            }
+
+            override fun onFailure(reason: Int) {
+                updateStatus("Peer scan hint: Enable Location & Wi-Fi (code $reason)")
+            }
+        })
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectToPeer(device: WifiP2pDevice) {
+        if (!hasWifiDirectPermissions()) {
+            requestNeededPermissions()
+            return
+        }
+        val config = WifiP2pConfig().apply {
+            deviceAddress = device.deviceAddress
+        }
+        wifiP2pManager?.connect(p2pChannel, config, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                updateStatus("Connecting to ${device.deviceName}...")
+            }
+
+            override fun onFailure(reason: Int) {
+                updateStatus("Connection failed (code $reason). Try again.")
+            }
+        })
+    }
+
+    private fun startReceiveServerIfNeeded() {
+        if (serverRunning) return
+        serverRunning = true
+        ioExecutor.execute {
+            try {
+                ServerSocket(transferPort).use { serverSocket ->
+                    while (!isFinishing) {
+                        serverSocket.accept().use { client ->
+                            val input = DataInputStream(BufferedInputStream(client.getInputStream()))
+                            val fileCount = input.readInt()
+                            for (i in 0 until fileCount) {
+                                val fileName = input.readUTF().replace("/", "_")
+                                val fileSize = input.readLong()
+                                val savedFile = saveIncomingFile(fileName, fileSize, input)
+                                runOnUiThread {
+                                    updateStatus("Received ($i+1/$fileCount): ${savedFile.name}")
+                                    if (currentTab == "RECEIVED") {
+                                        loadItemsForTab("RECEIVED")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (ex: Exception) {
+                serverRunning = false
+                if (!isFinishing) {
+                    runOnUiThread {
+                        updateStatus("Receiver socket note: ${ex.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveIncomingFile(fileName: String, fileSize: Long, input: DataInputStream): File {
+        val outDir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "ZenderX"
+        )
+        if (!outDir.exists()) outDir.mkdirs()
+        val outFile = File(outDir, fileName)
+
+        var remaining = fileSize
+        val buffer = ByteArray(16 * 1024)
+        FileOutputStream(outFile).use { fos ->
+            while (remaining > 0) {
+                val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                val read = input.read(buffer, 0, toRead)
+                if (read == -1) break
+                fos.write(buffer, 0, read)
+                remaining -= read.toLong()
+            }
+            fos.flush()
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, guessMimeType(fileName))
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ZenderX")
+                }
+                contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)?.let { uri ->
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(outFile).use { inp -> inp.copyTo(out) }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return outFile
+    }
+
+    private fun sendSelectedFilesToPeer(hostIp: String) {
+        val toSend = selectedItems.values.toList()
+        if (toSend.isEmpty()) return
+
+        ioExecutor.execute {
+            runOnUiThread {
+                progressBar.visibility = View.VISIBLE
+                progressBar.progress = 0
+                updateStatus("Sending ${toSend.size} item(s) to $hostIp...")
+            }
+
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(hostIp, transferPort), 8000)
+                    val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
+                    out.writeInt(toSend.size)
+
+                    toSend.forEachIndexed { idx, item ->
+                        val cleanName = sanitizeTransferFileName(item)
+                        val bytes = readItemBytes(item)
+                        out.writeUTF(cleanName)
+                        out.writeLong(bytes.size.toLong())
+                        out.write(bytes)
+                        out.flush()
+
+                        val pct = (((idx + 1) * 100f) / toSend.size).toInt()
+                        runOnUiThread {
+                            progressBar.progress = pct
+                            updateStatus("Sent ${idx + 1}/${toSend.size}: $cleanName")
+                        }
+                    }
+                }
+
+                runOnUiThread {
+                    selectedItems.clear()
+                    btnSend.text = "SEND (0)"
+                    itemAdapter.notifyDataSetChanged()
+                    progressBar.visibility = View.GONE
+                    updateStatus("Transfer complete!")
+                }
+            } catch (ex: Exception) {
+                runOnUiThread {
+                    progressBar.visibility = View.GONE
+                    updateStatus("Send failed: ${ex.message}")
+                }
+            }
+        }
+    }
+
+    private fun sanitizeTransferFileName(item: ShareItem): String {
+        val base = item.title.substringBefore(" (").replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return if (item.isApp && !base.endsWith(".apk", ignoreCase = true)) "$base.apk" else base
+    }
+
+    private fun readItemBytes(item: ShareItem): ByteArray {
+        if (!item.filePath.isNullOrBlank()) {
+            val f = File(item.filePath)
+            if (f.exists()) return f.readBytes()
+        }
+        val uri = item.uri ?: throw IllegalStateException("No readable source for ${item.title}")
+        contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalStateException("Unable to open stream for ${item.title}")
+    }
+
+    private fun hasWifiDirectPermissions(): Boolean {
+        val perms = requiredPermissions()
+        return perms.all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun requiredPermissions(): Array<String> {
+        val list = mutableListOf(
+            Manifest.permission.ACCESS_WIFI_STATE,
+            Manifest.permission.CHANGE_WIFI_STATE,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            list.add(Manifest.permission.READ_MEDIA_IMAGES)
+            list.add(Manifest.permission.READ_MEDIA_VIDEO)
+            list.add(Manifest.permission.READ_MEDIA_AUDIO)
+        } else {
+            list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        return list.toTypedArray()
+    }
+
+    private fun requestNeededPermissions() {
+        val missing = requiredPermissions().filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            if (ActivityCompat.shouldShowRequestPermissionRationale(this, missing.first())) {
+                permissionLauncher.launch(missing.toTypedArray())
+            } else {
+                permissionLauncher.launch(missing.toTypedArray())
+            }
+        }
+    }
+
+    private fun updateStatus(msg: String) {
+        tvStatus.text = "Status: $msg"
+    }
+
+    override fun onDestroy() {
+        p2pReceiver?.let {
             try {
                 unregisterReceiver(it)
             } catch (_: Exception) {
             }
         }
-        receiver = null
+        ioExecutor.shutdownNow()
+        super.onDestroy()
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        isServerRunning = false
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
+    private inner class ShareItemAdapter(
+        ctx: Context,
+        private val items: List<ShareItem>
+    ) : ArrayAdapter<ShareItem>(ctx, 0, items) {
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val row = convertView ?: layoutInflater.inflate(
+                android.R.layout.simple_list_item_2,
+                parent,
+                false
+            ).apply {
+                setBackgroundColor(Color.parseColor("#121619"))
+            }
+
+            val item = items[position]
+            val titleView = row.findViewById<TextView>(android.R.id.text1)
+            val subView = row.findViewById<TextView>(android.R.id.text2)
+
+            val key = item.filePath ?: item.uri?.toString() ?: item.title
+            val isSelected = selectedItems.containsKey(key)
+            val prefix = if (currentTab == "RECEIVED") "▶ " else if (isSelected) "☑ " else "☐ "
+
+            titleView.text = "$prefix${item.title}"
+            titleView.setTextColor(Color.parseColor(if (isSelected) "#34D399" else "#F8FAFC"))
+            titleView.textSize = 14f
+
+            subView.text = if (currentTab == "RECEIVED") {
+                "${formatSize(item.sizeBytes)} • Tap to open/play"
+            } else {
+                "${formatSize(item.sizeBytes)} • ${item.mimeType}"
+            }
+            subView.setTextColor(Color.parseColor("#94A3B8"))
+            subView.textSize = 12f
+
+            return row
         }
     }
 }
