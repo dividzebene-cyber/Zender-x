@@ -23,7 +23,6 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
-import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
@@ -69,7 +68,6 @@ class MainActivity : AppCompatActivity() {
     private val ioExecutor = Executors.newCachedThreadPool()
     private val transferPort = 8988
 
-    // Views from activity_main.xml
     private lateinit var tvStorageInfo: TextView
     private lateinit var btnQrConnect: Button
     private lateinit var tabReceived: Button
@@ -93,7 +91,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnReceive: Button
     private lateinit var lvItems: ListView
 
-    // Data & State
     private var currentTab = "APP"
     private val allTabItems = mutableListOf<ShareItem>()
     private val filteredItems = mutableListOf<ShareItem>()
@@ -286,7 +283,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSendReceiveChooserDialog() {
-        val options = arrayOf("Send selected files (${selectedItems.size})", "Receive files (Open receiver & QR)", "Scan QR Code")
+        val options = arrayOf(
+            "Send selected files (${selectedItems.size})",
+            "Receive files (Open receiver & QR)",
+            "Scan QR Code"
+        )
         AlertDialog.Builder(this)
             .setTitle("ZenderX Transfer")
             .setItems(options) { _, which ->
@@ -321,7 +322,9 @@ class MainActivity : AppCompatActivity() {
                             "${packageName}.fileprovider",
                             f
                         )
-                    } else item.uri
+                    } else {
+                        item.uri
+                    }
                 }
                 else -> item.uri
             }
@@ -382,7 +385,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (ex: Exception) {
                 runOnUiThread {
-                    updateStatus("Load info (${tab}): ${ex.message}")
+                    updateStatus("Load info ($tab): ${ex.message}")
                 }
             }
 
@@ -432,24 +435,29 @@ class MainActivity : AppCompatActivity() {
             MediaStore.MediaColumns.MIME_TYPE,
             MediaStore.MediaColumns.DATA
         )
-        contentResolver.query(collectionUri, projection, null, null, "${MediaStore.MediaColumns.DATE_ADDED} DESC")
-            ?.use { cursor ->
-                val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
-                val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
-                val dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+        contentResolver.query(
+            collectionUri,
+            projection,
+            null,
+            null,
+            "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+            val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+            val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+            val dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
 
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(idCol)
-                    val name = cursor.getString(nameCol) ?: "File_$id"
-                    val size = cursor.getLong(sizeCol)
-                    val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: defaultMime else defaultMime
-                    val path = if (dataCol >= 0) cursor.getString(dataCol) else null
-                    val contentUri = Uri.withAppendedPath(collectionUri, id.toString())
-                    out.add(ShareItem(name, size, mime, contentUri, path))
-                }
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idCol)
+                val name = cursor.getString(nameCol) ?: "File_$id"
+                val size = cursor.getLong(sizeCol)
+                val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: defaultMime else defaultMime
+                val path = if (dataCol >= 0) cursor.getString(dataCol) else null
+                val contentUri = Uri.withAppendedPath(collectionUri, id.toString())
+                out.add(ShareItem(name, size, mime, contentUri, path))
             }
+        }
     }
 
     private fun loadReceivedItems(out: MutableList<ShareItem>) {
@@ -662,7 +670,7 @@ class MainActivity : AppCompatActivity() {
                                 val fileSize = input.readLong()
                                 val savedFile = saveIncomingFile(fileName, fileSize, input)
                                 runOnUiThread {
-                                    updateStatus("Received ($i+1/$fileCount): ${savedFile.name}")
+                                    updateStatus("Received (${i + 1}/$fileCount): ${savedFile.name}")
                                     if (currentTab == "RECEIVED") {
                                         loadItemsForTab("RECEIVED")
                                     }
@@ -778,11 +786,14 @@ class MainActivity : AppCompatActivity() {
     private fun readItemBytes(item: ShareItem): ByteArray {
         if (!item.filePath.isNullOrBlank()) {
             val f = File(item.filePath)
-            if (f.exists()) return f.readBytes()
+            if (f.exists()) {
+                return f.readBytes()
+            }
         }
         val uri = item.uri ?: throw IllegalStateException("No readable source for ${item.title}")
-        contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        val stream = contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Unable to open stream for ${item.title}")
+        return stream.use { it.readBytes() }
     }
 
     private fun hasWifiDirectPermissions(): Boolean {
