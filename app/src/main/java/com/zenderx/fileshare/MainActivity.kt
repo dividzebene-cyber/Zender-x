@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
@@ -13,6 +14,8 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.net.Uri
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
@@ -23,8 +26,10 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
@@ -33,9 +38,11 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.MediaController
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -48,6 +55,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -60,13 +68,15 @@ data class ShareItem(
     val mimeType: String,
     val uri: Uri?,
     val filePath: String?,
-    val isApp: Boolean = false
+    val isApp: Boolean = false,
+    val packageName: String? = null
 )
 
 class MainActivity : AppCompatActivity() {
 
     private val ioExecutor = Executors.newCachedThreadPool()
     private val transferPort = 8988
+    private val streamBufferSize = 128 * 1024
 
     private lateinit var tvStorageInfo: TextView
     private lateinit var btnQrConnect: Button
@@ -107,6 +117,9 @@ class MainActivity : AppCompatActivity() {
     private var isGroupOwner = false
     private var serverRunning = false
 
+    private var audioPlayer: MediaPlayer? = null
+    private var pendingInstallItem: ShareItem? = null
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -126,6 +139,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val uninstallLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        loadItemsForTab(currentTab)
+        updateStorageInfo()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         try {
@@ -138,7 +158,7 @@ class MainActivity : AppCompatActivity() {
             updateStorageInfo()
             generateSimpleDeviceQr()
             loadItemsForTab("APP")
-            updateStatus("Ready — Select files/apps or tap Send / Receive below")
+            updateStatus("Ready — Select items to send or tap any item for actions")
         } catch (ex: Exception) {
             Toast.makeText(this, "Startup error: ${ex.message}", Toast.LENGTH_LONG).show()
         }
@@ -250,16 +270,12 @@ class MainActivity : AppCompatActivity() {
         lvItems.setOnItemClickListener { _, _, position, _ ->
             if (position !in filteredItems.indices) return@setOnItemClickListener
             val item = filteredItems[position]
-            if (currentTab == "RECEIVED") {
-                openReceivedItem(item)
-            } else {
-                toggleItemSelection(item)
-            }
+            showItemActionDialog(item)
         }
 
         lvItems.setOnItemLongClickListener { _, _, position, _ ->
             if (position !in filteredItems.indices) return@setOnItemLongClickListener true
-            openReceivedItem(filteredItems[position])
+            toggleItemSelection(filteredItems[position])
             true
         }
 
@@ -267,6 +283,256 @@ class MainActivity : AppCompatActivity() {
             if (position in peers.indices) {
                 connectToPeer(peers[position])
             }
+        }
+    }
+
+    private fun showItemActionDialog(item: ShareItem) {
+        val key = item.filePath ?: item.uri?.toString() ?: item.title
+        val isSelected = selectedItems.containsKey(key)
+        val selectLabel = if (isSelected) "Deselect for Send" else "Select for Send"
+        val isApk = item.isApp || item.title.lowercase(Locale.US).endsWith(".apk") ||
+            item.mimeType == "application/vnd.android.package-archive"
+        val isVideo = item.mimeType.startsWith("video/") ||
+            item.title.lowercase(Locale.US).let { it.endsWith(".mp4") || it.endsWith(".mkv") || it.endsWith(".3gp") }
+        val isAudio = item.mimeType.startsWith("audio/") ||
+            item.title.lowercase(Locale.US).let { it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".wav") || it.endsWith(".ogg") }
+
+        val actions = mutableListOf<String>()
+        actions.add(selectLabel)
+
+        if (isVideo) {
+            actions.add("Play Video in ZenderX")
+        }
+        if (isAudio) {
+            actions.add("Play Music in ZenderX")
+        }
+        if (isApk) {
+            actions.add("Install APK")
+        }
+        if (item.isApp && !item.packageName.isNullOrBlank() && item.packageName != packageName) {
+            actions.add("Uninstall App")
+        }
+        actions.add("Open with External App")
+
+        AlertDialog.Builder(this)
+            .setTitle(item.title)
+            .setItems(actions.toTypedArray()) { _, which ->
+                when (actions[which]) {
+                    selectLabel -> toggleItemSelection(item)
+                    "Play Video in ZenderX" -> playVideoInApp(item)
+                    "Play Music in ZenderX" -> playAudioInApp(item)
+                    "Install APK" -> installApkItem(item)
+                    "Uninstall App" -> uninstallAppItem(item)
+                    "Open with External App" -> openItemExternal(item)
+                }
+            }
+            .show()
+    }
+
+    private fun playVideoInApp(item: ShareItem) {
+        stopAudioPlayer()
+        val uri = resolvePlayableUri(item)
+        if (uri == null) {
+            Toast.makeText(this, "Cannot locate video source", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val btnClose = Button(this).apply {
+            text = "Close Player"
+            setBackgroundColor(Color.parseColor("#10B981"))
+            setTextColor(Color.WHITE)
+        }
+
+        val videoView = VideoView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            setVideoURI(uri)
+            val controller = MediaController(this@MainActivity)
+            controller.setAnchorView(this)
+            setMediaController(controller)
+        }
+
+        btnClose.setOnClickListener {
+            try {
+                videoView.stopPlayback()
+            } catch (_: Exception) {
+            }
+            dialog.dismiss()
+        }
+
+        dialog.setOnDismissListener {
+            try {
+                videoView.stopPlayback()
+            } catch (_: Exception) {
+            }
+        }
+
+        container.addView(btnClose)
+        container.addView(videoView)
+        dialog.setContentView(container)
+        dialog.show()
+
+        videoView.setOnPreparedListener { mp ->
+            mp.isLooping = false
+            videoView.start()
+        }
+        videoView.setOnErrorListener { _, _, _ ->
+            Toast.makeText(this, "Unable to play video inside app", Toast.LENGTH_SHORT).show()
+            false
+        }
+    }
+
+    private fun playAudioInApp(item: ShareItem) {
+        stopAudioPlayer()
+        val uri = resolvePlayableUri(item)
+        if (uri == null) {
+            Toast.makeText(this, "Cannot locate audio source", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .build()
+                )
+                setDataSource(this@MainActivity, uri)
+                prepare()
+                start()
+            }
+            audioPlayer = mp
+            updateStatus("Playing music: ${item.title}")
+
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("Now Playing")
+                .setMessage(item.title)
+                .setPositiveButton("Pause / Resume", null)
+                .setNegativeButton("Stop") { _, _ -> stopAudioPlayer() }
+                .setOnDismissListener { }
+                .create()
+
+            dialog.show()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                val player = audioPlayer ?: return@setOnClickListener
+                if (player.isPlaying) {
+                    player.pause()
+                    updateStatus("Paused: ${item.title}")
+                } else {
+                    player.start()
+                    updateStatus("Playing music: ${item.title}")
+                }
+            }
+
+            mp.setOnCompletionListener {
+                updateStatus("Finished playing: ${item.title}")
+            }
+        } catch (ex: Exception) {
+            Toast.makeText(this, "Audio playback error: ${ex.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun stopAudioPlayer() {
+        try {
+            audioPlayer?.stop()
+            audioPlayer?.release()
+        } catch (_: Exception) {
+        } finally {
+            audioPlayer = null
+        }
+    }
+
+    private fun resolvePlayableUri(item: ShareItem): Uri? {
+        if (!item.filePath.isNullOrBlank()) {
+            val f = File(item.filePath)
+            if (f.exists()) {
+                return Uri.fromFile(f)
+            }
+        }
+        return item.uri
+    }
+
+    private fun installApkItem(item: ShareItem) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                pendingInstallItem = item
+                Toast.makeText(
+                    this,
+                    "Allow 'Install unknown apps' for ZenderX, then return to install",
+                    Toast.LENGTH_LONG
+                ).show()
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(intent)
+                return
+            }
+
+            val apkUri: Uri? = if (!item.filePath.isNullOrBlank()) {
+                val f = File(item.filePath)
+                if (!f.exists()) null
+                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    FileProvider.getUriForFile(this, "${packageName}.fileprovider", f)
+                } else {
+                    Uri.fromFile(f)
+                }
+            } else {
+                item.uri
+            }
+
+            if (apkUri == null) {
+                Toast.makeText(this, "APK file not found", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+        } catch (ex: Exception) {
+            Toast.makeText(this, "Install error: ${ex.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun uninstallAppItem(item: ShareItem) {
+        val pkg = item.packageName
+        if (pkg.isNullOrBlank() || pkg == packageName) {
+            Toast.makeText(this, "Cannot uninstall this app", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_DELETE).apply {
+                data = Uri.parse("package:$pkg")
+            }
+            uninstallLauncher.launch(intent)
+        } catch (ex: Exception) {
+            Toast.makeText(this, "Uninstall error: ${ex.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val pending = pendingInstallItem
+        if (pending != null && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())) {
+            pendingInstallItem = null
+            installApkItem(pending)
         }
     }
 
@@ -311,7 +577,7 @@ class MainActivity : AppCompatActivity() {
         itemAdapter.notifyDataSetChanged()
     }
 
-    private fun openReceivedItem(item: ShareItem) {
+    private fun openItemExternal(item: ShareItem) {
         try {
             val targetUri: Uri? = when {
                 !item.filePath.isNullOrBlank() -> {
@@ -420,7 +686,8 @@ class MainActivity : AppCompatActivity() {
                     mimeType = "application/vnd.android.package-archive",
                     uri = null,
                     filePath = apkFile.absolutePath,
-                    isApp = true
+                    isApp = true,
+                    packageName = appInfo.packageName
                 )
             )
         }
@@ -468,13 +735,15 @@ class MainActivity : AppCompatActivity() {
         if (dir.exists() && dir.isDirectory) {
             dir.listFiles()?.sortedByDescending { it.lastModified() }?.forEach { file ->
                 if (file.isFile) {
+                    val mime = guessMimeType(file.name)
                     out.add(
                         ShareItem(
                             title = file.name,
                             sizeBytes = file.length(),
-                            mimeType = guessMimeType(file.name),
+                            mimeType = mime,
                             uri = Uri.fromFile(file),
-                            filePath = file.absolutePath
+                            filePath = file.absolutePath,
+                            isApp = mime == "application/vnd.android.package-archive"
                         )
                     )
                 }
@@ -485,9 +754,9 @@ class MainActivity : AppCompatActivity() {
     private fun guessMimeType(fileName: String): String {
         val lower = fileName.lowercase(Locale.US)
         return when {
-            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".avi") -> "video/*"
-            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") -> "image/*"
-            lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".wav") -> "audio/*"
+            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".avi") || lower.endsWith(".3gp") -> "video/*"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp") -> "image/*"
+            lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".wav") || lower.endsWith(".ogg") -> "audio/*"
             lower.endsWith(".apk") -> "application/vnd.android.package-archive"
             lower.endsWith(".pdf") -> "application/pdf"
             else -> "*/*"
@@ -663,14 +932,15 @@ class MainActivity : AppCompatActivity() {
                 ServerSocket(transferPort).use { serverSocket ->
                     while (!isFinishing) {
                         serverSocket.accept().use { client ->
-                            val input = DataInputStream(BufferedInputStream(client.getInputStream()))
+                            val input = DataInputStream(BufferedInputStream(client.getInputStream(), streamBufferSize))
                             val fileCount = input.readInt()
                             for (i in 0 until fileCount) {
                                 val fileName = input.readUTF().replace("/", "_")
                                 val fileSize = input.readLong()
-                                val savedFile = saveIncomingFile(fileName, fileSize, input)
+                                val savedFile = saveIncomingFileStream(fileName, fileSize, input)
                                 runOnUiThread {
                                     updateStatus("Received (${i + 1}/$fileCount): ${savedFile.name}")
+                                    updateStorageInfo()
                                     if (currentTab == "RECEIVED") {
                                         loadItemsForTab("RECEIVED")
                                     }
@@ -690,7 +960,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveIncomingFile(fileName: String, fileSize: Long, input: DataInputStream): File {
+    private fun saveIncomingFileStream(fileName: String, fileSize: Long, input: DataInputStream): File {
         val outDir = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             "ZenderX"
@@ -698,17 +968,19 @@ class MainActivity : AppCompatActivity() {
         if (!outDir.exists()) outDir.mkdirs()
         val outFile = File(outDir, fileName)
 
-        var remaining = fileSize
-        val buffer = ByteArray(16 * 1024)
+        var remaining = fileSize.coerceAtLeast(0L)
+        val buffer = ByteArray(streamBufferSize)
         FileOutputStream(outFile).use { fos ->
-            while (remaining > 0) {
-                val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                val read = input.read(buffer, 0, toRead)
-                if (read == -1) break
-                fos.write(buffer, 0, read)
-                remaining -= read.toLong()
+            BufferedOutputStream(fos, streamBufferSize).use { bos ->
+                while (remaining > 0) {
+                    val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                    val read = input.read(buffer, 0, toRead)
+                    if (read == -1) break
+                    bos.write(buffer, 0, read)
+                    remaining -= read.toLong()
+                }
+                bos.flush()
             }
-            fos.flush()
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -720,7 +992,14 @@ class MainActivity : AppCompatActivity() {
                 }
                 contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)?.let { uri ->
                     contentResolver.openOutputStream(uri)?.use { out ->
-                        FileInputStream(outFile).use { inp -> inp.copyTo(out) }
+                        BufferedOutputStream(out, streamBufferSize).use { bos ->
+                            FileInputStream(outFile).use { inp ->
+                                BufferedInputStream(inp, streamBufferSize).use { bis ->
+                                    bis.copyTo(bos, bufferSize = streamBufferSize)
+                                }
+                            }
+                            bos.flush()
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -742,16 +1021,54 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 Socket().use { socket ->
+                    socket.sendBufferSize = streamBufferSize
                     socket.connect(InetSocketAddress(hostIp, transferPort), 8000)
-                    val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
+                    val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), streamBufferSize))
                     out.writeInt(toSend.size)
+
+                    val buffer = ByteArray(streamBufferSize)
 
                     toSend.forEachIndexed { idx, item ->
                         val cleanName = sanitizeTransferFileName(item)
-                        val bytes = readItemBytes(item)
+                        val streamInfo = openItemStreamAndSize(item)
+                        val totalBytes = streamInfo.second
+
                         out.writeUTF(cleanName)
-                        out.writeLong(bytes.size.toLong())
-                        out.write(bytes)
+                        out.writeLong(totalBytes)
+
+                        var sentForItem = 0L
+                        val startTime = System.nanoTime()
+                        var lastUiUpdate = startTime
+
+                        streamInfo.first.use { rawStream ->
+                            BufferedInputStream(rawStream, streamBufferSize).use { bis ->
+                                while (true) {
+                                    val read = bis.read(buffer)
+                                    if (read == -1) break
+                                    out.write(buffer, 0, read)
+                                    sentForItem += read.toLong()
+
+                                    val now = System.nanoTime()
+                                    if (now - lastUiUpdate >= 250_000_000L) {
+                                        lastUiUpdate = now
+                                        val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                        val speedMb = (sentForItem / (1024.0 * 1024.0)) / elapsedSec
+                                        val overallPct = if (totalBytes > 0L) {
+                                            (((idx + (sentForItem.toFloat() / totalBytes.toFloat())) * 100f) / toSend.size).toInt()
+                                        } else {
+                                            (((idx + 1) * 100f) / toSend.size).toInt()
+                                        }.coerceIn(0, 100)
+
+                                        runOnUiThread {
+                                            progressBar.progress = overallPct
+                                            updateStatus(
+                                                "Sending ${idx + 1}/${toSend.size}: $cleanName (${String.format(Locale.US, "%.1f", speedMb)} MB/s)"
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         out.flush()
 
                         val pct = (((idx + 1) * 100f) / toSend.size).toInt()
@@ -783,17 +1100,24 @@ class MainActivity : AppCompatActivity() {
         return if (item.isApp && !base.endsWith(".apk", ignoreCase = true)) "$base.apk" else base
     }
 
-    private fun readItemBytes(item: ShareItem): ByteArray {
+    private fun openItemStreamAndSize(item: ShareItem): Pair<InputStream, Long> {
         if (!item.filePath.isNullOrBlank()) {
             val f = File(item.filePath)
             if (f.exists()) {
-                return f.readBytes()
+                return Pair(FileInputStream(f), f.length())
             }
         }
         val uri = item.uri ?: throw IllegalStateException("No readable source for ${item.title}")
         val stream = contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Unable to open stream for ${item.title}")
-        return stream.use { it.readBytes() }
+        val size = if (item.sizeBytes > 0L) item.sizeBytes else {
+            try {
+                contentResolver.openAssetFileDescriptor(uri, "r")?.length ?: 0L
+            } catch (_: Exception) {
+                0L
+            }
+        }
+        return Pair(stream, size)
     }
 
     private fun hasWifiDirectPermissions(): Boolean {
@@ -839,6 +1163,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopAudioPlayer()
         p2pReceiver?.let {
             try {
                 unregisterReceiver(it)
@@ -876,7 +1201,7 @@ class MainActivity : AppCompatActivity() {
             titleView.textSize = 14f
 
             subView.text = if (currentTab == "RECEIVED") {
-                "${formatSize(item.sizeBytes)} • Tap to open/play"
+                "${formatSize(item.sizeBytes)} • Tap for Play / Install / Open"
             } else {
                 "${formatSize(item.sizeBytes)} • ${item.mimeType}"
             }
