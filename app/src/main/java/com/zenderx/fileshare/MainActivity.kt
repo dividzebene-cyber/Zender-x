@@ -13,6 +13,7 @@ import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.MediaPlayer
@@ -29,7 +30,6 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
-import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
@@ -117,7 +117,12 @@ class MainActivity : AppCompatActivity() {
     private var isGroupOwner = false
     private var serverRunning = false
 
+    private var sentCount = 0
+    private var receivedCount = 0
+    private var totalTransferredBytes = 0L
+
     private var audioPlayer: MediaPlayer? = null
+    private var currentPlayingTitle: String? = null
     private var pendingInstallItem: ShareItem? = null
 
     private val permissionLauncher = registerForActivityResult(
@@ -247,16 +252,10 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val targetIp = connectedHostAddress
-            if (targetIp != null) {
+            if (!targetIp.isNullOrBlank()) {
                 sendSelectedFilesToPeer(targetIp)
             } else {
-                toggleConnectionPanel(show = true)
-                discoverPeers()
-                Toast.makeText(
-                    this,
-                    "Connect to receiver via QR or peer list, then tap SEND (${selectedItems.size})",
-                    Toast.LENGTH_LONG
-                ).show()
+                promptDirectIpOrConnect()
             }
         }
 
@@ -286,33 +285,58 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun promptDirectIpOrConnect() {
+        val input = EditText(this).apply {
+            hint = "Peer IP (e.g. 192.168.49.1) or leave blank for Wi-Fi Direct"
+        }
+        toggleConnectionPanel(show = true)
+        discoverPeers()
+        AlertDialog.Builder(this)
+            .setTitle("Send (${selectedItems.size} item(s))")
+            .setMessage("Pick a discovered Wi-Fi Direct device below, scan QR, or enter peer IP directly:")
+            .setView(input)
+            .setPositiveButton("Send to IP") { _, _ ->
+                val ip = input.text?.toString()?.trim().orEmpty()
+                if (ip.isNotEmpty()) {
+                    connectedHostAddress = ip
+                    sendSelectedFilesToPeer(ip)
+                } else {
+                    Toast.makeText(this, "Select a device from the list or scan QR", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
     private fun showItemActionDialog(item: ShareItem) {
         val key = item.filePath ?: item.uri?.toString() ?: item.title
         val isSelected = selectedItems.containsKey(key)
         val selectLabel = if (isSelected) "Deselect for Send" else "Select for Send"
-        val isApk = item.isApp || item.title.lowercase(Locale.US).endsWith(".apk") ||
+        val lower = item.title.lowercase(Locale.US)
+        val isApk = item.isApp || lower.endsWith(".apk") ||
             item.mimeType == "application/vnd.android.package-archive"
         val isVideo = item.mimeType.startsWith("video/") ||
-            item.title.lowercase(Locale.US).let { it.endsWith(".mp4") || it.endsWith(".mkv") || it.endsWith(".3gp") }
+            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".3gp") || lower.endsWith(".avi")
         val isAudio = item.mimeType.startsWith("audio/") ||
-            item.title.lowercase(Locale.US).let { it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".wav") || it.endsWith(".ogg") }
+            lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".wav") || lower.endsWith(".ogg")
+        val isImage = item.mimeType.startsWith("image/") ||
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
 
         val actions = mutableListOf<String>()
         actions.add(selectLabel)
 
-        if (isVideo) {
-            actions.add("Play Video in ZenderX")
-        }
-        if (isAudio) {
-            actions.add("Play Music in ZenderX")
-        }
-        if (isApk) {
-            actions.add("Install APK")
-        }
+        if (isVideo) actions.add("Play Video in ZenderX")
+        if (isAudio) actions.add("Play Music in ZenderX")
+        if (isImage) actions.add("View Photo in ZenderX")
+        if (isApk) actions.add("Install APK")
         if (item.isApp && !item.packageName.isNullOrBlank() && item.packageName != packageName) {
             actions.add("Uninstall App")
         }
+        actions.add("Share File")
         actions.add("Open with External App")
+        if (!item.isApp && !item.filePath.isNullOrBlank()) {
+            actions.add("Delete File")
+        }
 
         AlertDialog.Builder(this)
             .setTitle(item.title)
@@ -321,12 +345,124 @@ class MainActivity : AppCompatActivity() {
                     selectLabel -> toggleItemSelection(item)
                     "Play Video in ZenderX" -> playVideoInApp(item)
                     "Play Music in ZenderX" -> playAudioInApp(item)
+                    "View Photo in ZenderX" -> viewPhotoInApp(item)
                     "Install APK" -> installApkItem(item)
                     "Uninstall App" -> uninstallAppItem(item)
+                    "Share File" -> shareItem(item)
                     "Open with External App" -> openItemExternal(item)
+                    "Delete File" -> deleteLocalFileItem(item)
                 }
             }
             .show()
+    }
+
+    private fun viewPhotoInApp(item: ShareItem) {
+        val uri = resolvePlayableUri(item)
+        if (uri == null) {
+            Toast.makeText(this, "Cannot open image", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        ioExecutor.execute {
+            val bitmap: Bitmap? = try {
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream)
+                }
+            } catch (_: Exception) {
+                null
+            }
+
+            runOnUiThread {
+                if (bitmap == null) {
+                    openItemExternal(item)
+                    return@runOnUiThread
+                }
+                val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+                val container = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(Color.BLACK)
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+                val btnClose = Button(this).apply {
+                    text = "Close Photo"
+                    setBackgroundColor(Color.parseColor("#10B981"))
+                    setTextColor(Color.WHITE)
+                    setOnClickListener { dialog.dismiss() }
+                }
+                val imageView = ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f
+                    )
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setImageBitmap(bitmap)
+                }
+                container.addView(btnClose)
+                container.addView(imageView)
+                dialog.setContentView(container)
+                dialog.show()
+            }
+        }
+    }
+
+    private fun shareItem(item: ShareItem) {
+        try {
+            val targetUri = getShareableUri(item)
+            if (targetUri == null) {
+                Toast.makeText(this, "Cannot share item", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = item.mimeType.ifBlank { "*/*" }
+                putExtra(Intent.EXTRA_STREAM, targetUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Share via"))
+        } catch (ex: Exception) {
+            Toast.makeText(this, "Share error: ${ex.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun deleteLocalFileItem(item: ShareItem) {
+        val path = item.filePath ?: return
+        val file = File(path)
+        if (!file.exists()) return
+
+        AlertDialog.Builder(this)
+            .setTitle("Delete File")
+            .setMessage("Delete ${item.title}?")
+            .setPositiveButton("Delete") { _, _ ->
+                if (file.delete()) {
+                    val key = item.filePath
+                    selectedItems.remove(key)
+                    btnSend.text = "SEND (${selectedItems.size})"
+                    loadItemsForTab(currentTab)
+                    updateStorageInfo()
+                    Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Could not delete file", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun getShareableUri(item: ShareItem): Uri? {
+        if (!item.filePath.isNullOrBlank()) {
+            val f = File(item.filePath)
+            if (f.exists()) {
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    FileProvider.getUriForFile(this, "${packageName}.fileprovider", f)
+                } else {
+                    Uri.fromFile(f)
+                }
+            }
+        }
+        return item.uri
     }
 
     private fun playVideoInApp(item: ShareItem) {
@@ -416,14 +552,15 @@ class MainActivity : AppCompatActivity() {
                 start()
             }
             audioPlayer = mp
+            currentPlayingTitle = item.title
             updateStatus("Playing music: ${item.title}")
 
             val dialog = AlertDialog.Builder(this)
-                .setTitle("Now Playing")
+                .setTitle("Now Playing (Continues in background)")
                 .setMessage(item.title)
                 .setPositiveButton("Pause / Resume", null)
-                .setNegativeButton("Stop") { _, _ -> stopAudioPlayer() }
-                .setOnDismissListener { }
+                .setNeutralButton("Stop Music") { _, _ -> stopAudioPlayer() }
+                .setNegativeButton("Close Box", null)
                 .create()
 
             dialog.show()
@@ -439,6 +576,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             mp.setOnCompletionListener {
+                currentPlayingTitle = null
                 updateStatus("Finished playing: ${item.title}")
             }
         } catch (ex: Exception) {
@@ -453,6 +591,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         } finally {
             audioPlayer = null
+            currentPlayingTitle = null
         }
     }
 
@@ -549,18 +688,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSendReceiveChooserDialog() {
+        val summary = "Sent: $sentCount | Received: $receivedCount | Shared: ${formatSize(totalTransferredBytes)}"
         val options = arrayOf(
             "Send selected files (${selectedItems.size})",
             "Receive files (Open receiver & QR)",
-            "Scan QR Code"
+            "Scan QR Code",
+            if (audioPlayer != null) "Stop background music (${currentPlayingTitle.orEmpty()})" else "Enter Peer IP manually"
         )
         AlertDialog.Builder(this)
-            .setTitle("ZenderX Transfer")
+            .setTitle("ZenderX Transfer Center")
+            .setMessage(summary)
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> btnSend.performClick()
                     1 -> btnReceive.performClick()
                     2 -> startQrScanner()
+                    3 -> {
+                        if (audioPlayer != null) stopAudioPlayer()
+                        else promptDirectIpOrConnect()
+                    }
                 }
             }
             .show()
@@ -579,22 +725,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openItemExternal(item: ShareItem) {
         try {
-            val targetUri: Uri? = when {
-                !item.filePath.isNullOrBlank() -> {
-                    val f = File(item.filePath)
-                    if (f.exists()) {
-                        FileProvider.getUriForFile(
-                            this,
-                            "${packageName}.fileprovider",
-                            f
-                        )
-                    } else {
-                        item.uri
-                    }
-                }
-                else -> item.uri
-            }
-
+            val targetUri = getShareableUri(item)
             if (targetUri == null) {
                 Toast.makeText(this, "Cannot open file", Toast.LENGTH_SHORT).show()
                 return
@@ -776,7 +907,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun generateSimpleDeviceQr() {
         val deviceName = Build.MODEL ?: "ZenderX-Device"
-        val payload = "ZENDERX_P2P|$deviceName|$transferPort"
+        val ipHint = connectedHostAddress ?: "P2P"
+        val payload = "ZENDERX_P2P|$deviceName|$ipHint|$transferPort"
         tvQrInfo.text = "Device: $deviceName (Port $transferPort)"
 
         val size = 240
@@ -835,6 +967,11 @@ class MainActivity : AppCompatActivity() {
         val parts = raw.split("|")
         if (parts.size >= 2 && parts[0] == "ZENDERX_P2P") {
             tvConnectionHeader.text = "Target: ${parts[1]}"
+            if (parts.size >= 3 && parts[2].matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+"))) {
+                connectedHostAddress = parts[2]
+            }
+        } else if (raw.trim().matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+"))) {
+            connectedHostAddress = raw.trim()
         }
         discoverPeers()
     }
@@ -870,6 +1007,7 @@ class MainActivity : AppCompatActivity() {
                             if (info != null && info.groupFormed) {
                                 isGroupOwner = info.isGroupOwner
                                 connectedHostAddress = info.groupOwnerAddress?.hostAddress
+                                generateSimpleDeviceQr()
                                 startReceiveServerIfNeeded()
                                 updateStatus("Connected! Role: ${if (isGroupOwner) "Host" else "Client"}")
                             }
@@ -938,6 +1076,8 @@ class MainActivity : AppCompatActivity() {
                                 val fileName = input.readUTF().replace("/", "_")
                                 val fileSize = input.readLong()
                                 val savedFile = saveIncomingFileStream(fileName, fileSize, input)
+                                receivedCount += 1
+                                totalTransferredBytes += savedFile.length()
                                 runOnUiThread {
                                     updateStatus("Received (${i + 1}/$fileCount): ${savedFile.name}")
                                     updateStorageInfo()
@@ -1070,6 +1210,8 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         out.flush()
+                        sentCount += 1
+                        totalTransferredBytes += sentForItem
 
                         val pct = (((idx + 1) * 100f) / toSend.size).toInt()
                         runOnUiThread {
@@ -1084,7 +1226,7 @@ class MainActivity : AppCompatActivity() {
                     btnSend.text = "SEND (0)"
                     itemAdapter.notifyDataSetChanged()
                     progressBar.visibility = View.GONE
-                    updateStatus("Transfer complete!")
+                    updateStatus("Transfer complete! (${formatSize(totalTransferredBytes)} total)")
                 }
             } catch (ex: Exception) {
                 runOnUiThread {
@@ -1201,7 +1343,7 @@ class MainActivity : AppCompatActivity() {
             titleView.textSize = 14f
 
             subView.text = if (currentTab == "RECEIVED") {
-                "${formatSize(item.sizeBytes)} • Tap for Play / Install / Open"
+                "${formatSize(item.sizeBytes)} • Tap for Play / View / Install / Share"
             } else {
                 "${formatSize(item.sizeBytes)} • ${item.mimeType}"
             }
