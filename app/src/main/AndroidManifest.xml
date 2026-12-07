@@ -1,78 +1,86 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-xmlns:tools="http://schemas.android.com/tools">
-​<!-- Wi-Fi and peer discovery permissions -->
-<uses-permission
-android:name="android.permission.ACCESS_WIFI_STATE"
-android:required="true" />
-<uses-permission
-android:name="android.permission.CHANGE_WIFI_STATE"
-android:required="true" />
-<uses-permission
-android:name="android.permission.ACCESS_FINE_LOCATION"
-android:required="false" />
-<uses-permission
-android:name="android.permission.ACCESS_COARSE_LOCATION"
-android:required="false" />
-<uses-permission
-android:name="android.permission.NEARBY_WIFI_DEVICES"
-android:usesPermissionFlags="neverForLocation"
-tools:targetApi="tiramisu" />
-<uses-permission android:name="android.permission.INTERNET" />
-​<!-- Media and storage permissions across Android versions -->
-<uses-permission
-android:name="android.permission.READ_EXTERNAL_STORAGE"
-android:maxSdkVersion="32" />
-<uses-permission
-android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-android:maxSdkVersion="29" />
-<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
-​<!-- Permissions for installing APK files and uninstalling apps -->
-<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-<uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
-​<!-- Package visibility queries for Android 11+ -->
-<queries>
-<intent>
-<action android:name="android.intent.action.VIEW" />
-<data android:mimeType="*/*" />
-</intent>
-<intent>
-<action android:name="android.intent.action.VIEW" />
-<data android:mimeType="application/vnd.android.package-archive" />
-</intent>
-<intent>
-<action android:name="android.intent.action.DELETE" />
-</intent>
-<intent>
-<action android:name="com.google.zxing.client.android.SCAN" />
-</intent>
-</queries>
-​<!-- Avoid referencing missing custom mipmap/string/style resources so resource linking succeeds -->
-<application
-android:allowBackup="true"
-android:label="ZenderX"
-android:requestLegacyExternalStorage="true"
-android:supportsRtl="true"
-android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
-​<activity
-android:name=".MainActivity"
-android:exported="true">
-<intent-filter>
-<action android:name="android.intent.action.MAIN" />
-<category android:name="android.intent.category.LAUNCHER" />
-</intent-filter>
-</activity>
-​<!-- FileProvider for safely sharing APKs and files -->
-<provider
-android:name="androidx.core.content.FileProvider"
-android:authorities="${applicationId}.fileprovider"
-android:exported="false"
-android:grantUriPermissions="true">
-<meta-data
-android:name="android.support.FILE_PROVIDER_PATHS"
-android:resource="@xml/file_paths" />
-</provider>
-</application>
-​</manifest>
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Wi-Fi and peer discovery permissions -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission
+        android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.ACCESS_COARSE_LOCATION"
+        android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="tiramisu" />
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Media and storage permissions across Android versions -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+
+    <!-- Permissions for installing APK files and uninstalling apps -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
+    <!-- Needed on Android 11+ so the APP tab can list all installed apps -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    <!-- Package visibility queries for Android 11+ -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.android.package-archive" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DELETE" />
+        </intent>
+        <intent>
+            <action android:name="com.google.zxing.client.android.SCAN" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="true"
+        android:label="ZenderX"
+        android:requestLegacyExternalStorage="true"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- FileProvider for safely sharing APKs and files -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+
+</manifest>
