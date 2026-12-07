@@ -184,7 +184,6 @@ class MainActivity : AppCompatActivity() {
         updateStorageInfo()
     }
 
-    // SAF Document Picker for Android 13+ PDFs, ZIPs, Docs, and general files
     private val documentPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
@@ -392,6 +391,21 @@ class MainActivity : AppCompatActivity() {
 
         parentLayout.addView(speedDashboardCard, listIndex)
         parentLayout.addView(selectionBar, listIndex + 1)
+    }
+
+    private fun showBigSpeedDashboard(
+        direction: String,
+        fileName: String,
+        speedMb: Double,
+        percent: Int
+    ) {
+        hideDashboardRunnable?.let { speedDashboardCard.removeCallbacks(it) }
+        speedDashboardCard.visibility = View.VISIBLE
+        tvBigTransferDirection.text = direction
+        tvBigSpeedValue.text = String.format(Locale.US, "%.1f MB/s", speedMb)
+        tvBigProgressPercent.text = "$percent%"
+        tvBigFileName.text = fileName
+        bigProgressBar.progress = percent.coerceIn(0, 100)
     }
 
     private fun setupAdapters() {
@@ -726,7 +740,6 @@ class MainActivity : AppCompatActivity() {
         videoView.setOnPreparedListener { videoView.start() }
     }
 
-    // Non-blocking async preparation so main thread never freezes on large audio files
     private fun playAudioInApp(item: ShareItem) {
         stopAudioPlayer()
         val uri = resolvePlayableUri(item) ?: return
@@ -1029,14 +1042,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadDocumentAndDownloadFiles(out: MutableList<ShareItem>) {
-        // 1. Include persisted SAF documents picked by the user (works on Android 13+)
         for (perm in contentResolver.persistedUriPermissions) {
             if (perm.isReadPermission) {
                 querySingleDocumentUri(perm.uri)?.let { out.add(it) }
             }
         }
 
-        // 2. Query MediaStore Downloads on Android 10+ (accessible without broad storage permission)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             loadMediaItems(MediaStore.Downloads.EXTERNAL_CONTENT_URI, "*/*", out)
         } else {
@@ -1156,9 +1167,6 @@ class MainActivity : AppCompatActivity() {
         itemAdapter.notifyDataSetChanged()
     }
 
-    /**
-     * Generates a real, scannable QR code using ZXing QRCodeWriter.
-     */
     private fun generateRealDeviceQr() {
         val deviceName = Build.MODEL ?: "ZenderX-Device"
         val ipHint = connectedPeerIp ?: "192.168.49.1"
@@ -1312,12 +1320,6 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    /**
-     * Resilient Continuous Receive Server:
-     * - Outer loop stays alive even if a single client fails or disconnects midway.
-     * - Prompts receiver for explicit Accept / Decline authorization before saving files.
-     * - Validates fileCount bounds and throws IOException on truncated streams.
-     */
     private fun startReceiveServerIfNeeded() {
         if (!serverRunning.compareAndSet(false, true)) return
 
@@ -1337,7 +1339,6 @@ class MainActivity : AppCompatActivity() {
                         continue
                     }
 
-                    // Handle each client safely inside the loop so one failed transfer never kills the server
                     try {
                         client.use { sock ->
                             sock.soTimeout = 30_000
@@ -1463,12 +1464,6 @@ class MainActivity : AppCompatActivity() {
         return approved.get()
     }
 
-    /**
-     * Writes incoming file ONCE:
-     * - On Android 10 (Q)+: writes strictly via MediaStore Downloads (with IS_PENDING until verified complete).
-     * - On Android 9 and below: writes directly to Downloads/ZenderX with collision numbering.
-     * - Throws IOException and deletes partial data if stream ends before remaining == 0.
-     */
     private fun saveIncomingFileStreamOnce(
         fileName: String,
         fileSize: Long,
@@ -1561,6 +1556,7 @@ class MainActivity : AppCompatActivity() {
         val buffer = ByteArray(streamBufferSize)
         val startTime = System.nanoTime()
         var lastUiUpdate = startTime
+        val safeTotalItems = totalItems.coerceAtLeast(1).toDouble()
 
         while (remaining > 0L) {
             val toRead = minOf(buffer.size.toLong(), remaining).toInt()
@@ -1576,12 +1572,10 @@ class MainActivity : AppCompatActivity() {
             if (now - lastUiUpdate >= 200_000_000L) {
                 lastUiUpdate = now
                 val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
-                val speedMb = (receivedForItem / (1024.0 * 1024.0)) / elapsedSec
-                val overallPct = if (fileSize > 0L) {
-                    (((itemIndex.toDouble() + (receivedForItem.toDouble() / fileSize.toDouble())) * 100.0) / totalItems.toDouble()).toInt()
-                } else {
-                    (((itemIndex + 1).toDouble() * 100.0) / totalItems.toDouble()).toInt()
-                }.coerceIn(0, 100)
+                val speedMb = (receivedForItem.toDouble() / (1024.0 * 1024.0)) / elapsedSec
+                val itemFraction = if (fileSize > 0L) receivedForItem.toDouble() / fileSize.toDouble() else 1.0
+                val rawPct = ((itemIndex.toDouble() + itemFraction) * 100.0) / safeTotalItems
+                val overallPct = rawPct.toInt().coerceIn(0, 100)
 
                 runOnUiThread {
                     showBigSpeedDashboard(
@@ -1686,6 +1680,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val buffer = ByteArray(streamBufferSize)
+                    val safeTotalCount = toSend.size.coerceAtLeast(1).toDouble()
 
                     toSend.forEachIndexed { idx, item ->
                         val cleanName = sanitizeTransferFileName(item)
@@ -1711,12 +1706,10 @@ class MainActivity : AppCompatActivity() {
                                     if (now - lastUiUpdate >= 200_000_000L) {
                                         lastUiUpdate = now
                                         val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                        val speedMb = (sentForItem / (1024.0 * 1024.0)) / elapsedSec
-                                        val overallPct = if (totalBytes > 0L) {
-                                            (((idx.toDouble() + (sentForItem.toDouble() / totalBytes.toDouble())) * 100.0) / toSend.size.toDouble()).toInt()
-                                        } else {
-                                            (((idx + 1).toDouble() * 100.0) / toSend.size.toDouble()).toInt()
-                                        }.coerceIn(0, 100)
+                                        val speedMb = (sentForItem.toDouble() / (1024.0 * 1024.0)) / elapsedSec
+                                        val itemFraction = if (totalBytes > 0L) sentForItem.toDouble() / totalBytes.toDouble() else 1.0
+                                        val rawPct = ((idx.toDouble() + itemFraction) * 100.0) / safeTotalCount
+                                        val overallPct = rawPct.toInt().coerceIn(0, 100)
 
                                         runOnUiThread {
                                             progressBar.progress = overallPct
@@ -1770,9 +1763,6 @@ class MainActivity : AppCompatActivity() {
         speedDashboardCard.postDelayed(runnable, 3500L)
     }
 
-    /**
-     * Preserves Unicode / Amharic characters while blocking path traversal (/ and \).
-     */
     private fun sanitizeTransferFileName(item: ShareItem): String {
         val rawBase = if (item.isApp) item.title.substringBefore(" (") else item.title
         val safeBase = sanitizeIncomingFileName(rawBase)
