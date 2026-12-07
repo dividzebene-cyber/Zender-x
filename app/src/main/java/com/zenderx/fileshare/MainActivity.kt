@@ -33,10 +33,10 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.MimeTypeMap
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -50,6 +50,7 @@ import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.google.zxing.BarcodeFormat
@@ -63,12 +64,10 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Locale
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -88,16 +87,11 @@ data class ShareItem(
 
 class MainActivity : AppCompatActivity() {
 
-    companion object {
-        private const val PROTOCOL_MAGIC = "ZENDERX1"
-        private const val MAX_FILES_PER_BATCH = 1000
-    }
-
     private val ioExecutor = Executors.newCachedThreadPool()
     private val transferPort = 8988
     private val streamBufferSize = 128 * 1024
+    private val maxFilesPerBatch = 500
 
-    // Views
     private lateinit var tvStorageInfo: TextView
     private lateinit var btnQrConnect: Button
     private lateinit var tabReceived: Button
@@ -121,7 +115,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnReceive: Button
     private lateinit var lvItems: ListView
 
-    // Dynamic speed dashboard
     private lateinit var speedDashboardCard: LinearLayout
     private lateinit var tvBigTransferDirection: TextView
     private lateinit var tvBigSpeedValue: TextView
@@ -129,13 +122,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvBigFileName: TextView
     private lateinit var bigProgressBar: ProgressBar
     private lateinit var btnSelectAllToggle: Button
-    private val hideDashboardRunnable = Runnable { speedDashboardCard.visibility = View.GONE }
+    private lateinit var btnPickDocumentFiles: Button
 
+    @Volatile
     private var currentTab = "APP"
     private val allTabItems = mutableListOf<ShareItem>()
     private val filteredItems = mutableListOf<ShareItem>()
     private val selectedItems = linkedMapOf<String, ShareItem>()
-    private val pickedItems = CopyOnWriteArrayList<ShareItem>()
     private lateinit var itemAdapter: ShareItemAdapter
 
     private val peers = mutableListOf<WifiP2pDevice>()
@@ -145,11 +138,16 @@ class MainActivity : AppCompatActivity() {
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var p2pReceiver: BroadcastReceiver? = null
 
-    // Shared between threads
-    @Volatile private var connectedPeerIp: String? = null
-    @Volatile private var isGroupOwner = false
-    @Volatile private var serverRunning = false
-    @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile
+    private var connectedPeerIp: String? = null
+
+    @Volatile
+    private var isGroupOwner = false
+
+    private val serverRunning = AtomicBoolean(false)
+
+    @Volatile
+    private var activeServerSocket: ServerSocket? = null
 
     private val sentCount = AtomicInteger(0)
     private val receivedCount = AtomicInteger(0)
@@ -158,6 +156,7 @@ class MainActivity : AppCompatActivity() {
     private var audioPlayer: MediaPlayer? = null
     private var currentPlayingTitle: String? = null
     private var pendingInstallItem: ShareItem? = null
+    private var hideDashboardRunnable: Runnable? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -185,21 +184,34 @@ class MainActivity : AppCompatActivity() {
         updateStorageInfo()
     }
 
-    // System file picker: lets the user pick documents (PDF, ZIP, ...) without any extra permission
-    private val pickFilesLauncher = registerForActivityResult(
+    // SAF Document Picker for Android 13+ PDFs, ZIPs, Docs, and general files
+    private val documentPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        if (uris.isNotEmpty()) {
-            uris.forEach { uri ->
-                val (name, size) = queryNameAndSize(uri)
-                val mime = contentResolver.getType(uri) ?: "*/*"
-                val item = ShareItem(name, size, mime, uri, null)
-                pickedItems.add(item)
-                selectedItems[itemKey(item)] = item
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        var added = 0
+        for (uri in uris) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            val item = querySingleDocumentUri(uri) ?: continue
+            val key = item.filePath ?: item.uri?.toString() ?: item.title
+            selectedItems[key] = item
+            if (currentTab == "FILES" && allTabItems.none { it.uri == uri }) {
+                allTabItems.add(0, item)
+            }
+            added++
+        }
+        if (added > 0) {
+            if (currentTab == "FILES") {
+                filterItems(etSearch.text?.toString().orEmpty())
             }
             btnSend.text = "SEND (${selectedItems.size})"
-            if (currentTab == "FILES") loadItemsForTab("FILES") else itemAdapter.notifyDataSetChanged()
-            updateStatus("${uris.size} file(s) added to the send list")
+            Toast.makeText(this, "$added document(s) selected for send", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -214,21 +226,22 @@ class MainActivity : AppCompatActivity() {
             setupWifiDirect()
             requestNeededPermissions()
             updateStorageInfo()
-            generateSimpleDeviceQr()
+            generateRealDeviceQr()
             startReceiveServerIfNeeded()
             loadItemsForTab("APP")
-            updateStatus("Ready — Tap items to select multiple, long-press for Play/Install")
+            updateStatus("Ready — Tap items to select multiple, hold for Play/Install")
         } catch (ex: Exception) {
             Toast.makeText(this, "Startup error: ${ex.message}", Toast.LENGTH_LONG).show()
         }
     }
 
-    // ---------------------------------------------------------------- helpers
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun itemKey(item: ShareItem): String =
-        item.filePath ?: item.uri?.toString() ?: item.title
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
 
     private fun bindViews() {
         tvStorageInfo = findViewById(R.id.tvStorageInfo)
@@ -262,7 +275,7 @@ class MainActivity : AppCompatActivity() {
         val selectionBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             setBackgroundColor(Color.parseColor("#16211D"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -277,42 +290,47 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        val btnPickFiles = Button(this).apply {
-            text = "Pick Files"
-            textSize = 12f
-            minWidth = 0
-            minimumWidth = 0
-            setBackgroundColor(Color.parseColor("#0A5936"))
+        btnPickDocumentFiles = Button(this).apply {
+            text = "+ Docs/PDF"
+            textSize = 11f
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#0284C7"))
             setTextColor(Color.WHITE)
             setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener { pickFilesLauncher.launch(arrayOf("*/*")) }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                documentPickerLauncher.launch(arrayOf("*/*"))
+            }
         }
 
         btnSelectAllToggle = Button(this).apply {
             text = "Select All"
-            textSize = 12f
-            minWidth = 0
-            minimumWidth = 0
+            textSize = 11f
             setBackgroundColor(Color.parseColor("#0D9488"))
             setTextColor(Color.WHITE)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(12), dp(4), dp(12), dp(4))
             setOnClickListener { toggleSelectAllVisible() }
         }
 
         selectionBar.addView(tvHint)
-        selectionBar.addView(btnPickFiles)
+        selectionBar.addView(btnPickDocumentFiles)
         selectionBar.addView(btnSelectAllToggle)
 
         speedDashboardCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#064E3B"))
-            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                setMargins(dp(8), dp(5), dp(8), dp(5))
+                setMargins(dp(10), dp(6), dp(10), dp(6))
             }
         }
 
@@ -355,7 +373,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 14f
             maxLines = 1
-            setPadding(0, dp(3), 0, dp(5))
+            setPadding(0, dp(4), 0, dp(6))
         }
 
         bigProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -363,7 +381,7 @@ class MainActivity : AppCompatActivity() {
             progress = 0
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(8)
+                dp(12)
             )
         }
 
@@ -397,6 +415,7 @@ class MainActivity : AppCompatActivity() {
         tabMap.forEach { (tabName, button) ->
             button.setOnClickListener {
                 currentTab = tabName
+                btnPickDocumentFiles.visibility = if (tabName == "FILES") View.VISIBLE else View.GONE
                 highlightActiveTab(tabMap, tabName)
                 loadItemsForTab(tabName)
             }
@@ -416,11 +435,17 @@ class MainActivity : AppCompatActivity() {
             discoverPeers()
         }
 
-        btnClosePanel.setOnClickListener { toggleConnectionPanel(show = false) }
+        btnClosePanel.setOnClickListener {
+            toggleConnectionPanel(show = false)
+        }
 
-        btnScanQr.setOnClickListener { startQrScanner() }
+        btnScanQr.setOnClickListener {
+            startQrScanner()
+        }
 
-        btnTransferCenter.setOnClickListener { showSendReceiveChooserDialog() }
+        btnTransferCenter.setOnClickListener {
+            showSendReceiveChooserDialog()
+        }
 
         btnSend.setOnClickListener {
             if (selectedItems.isEmpty()) {
@@ -441,7 +466,7 @@ class MainActivity : AppCompatActivity() {
             discoverPeers()
             btnReceive.text = "RECEIVING ✓"
             btnReceive.setBackgroundColor(Color.parseColor("#059669"))
-            updateStatus("Receive Ready — Stay here; incoming files will ask for your approval")
+            updateStatus("Receive Ready — Approval prompt will appear when a sender connects")
         }
 
         lvItems.setOnItemClickListener { _, _, position, _ ->
@@ -450,23 +475,35 @@ class MainActivity : AppCompatActivity() {
         }
 
         lvItems.setOnItemLongClickListener { _, _, position, _ ->
-            if (position in filteredItems.indices) showItemActionDialog(filteredItems[position])
+            if (position !in filteredItems.indices) return@setOnItemLongClickListener true
+            showItemActionDialog(filteredItems[position])
             true
         }
 
         lvPeers.setOnItemClickListener { _, _, position, _ ->
-            if (position in peers.indices) connectToPeer(peers[position])
+            if (position in peers.indices) {
+                connectToPeer(peers[position])
+            }
         }
     }
 
     private fun toggleSelectAllVisible() {
         if (filteredItems.isEmpty()) return
-        val allVisibleSelected = filteredItems.all { selectedItems.containsKey(itemKey(it)) }
+        val allVisibleSelected = filteredItems.all { item ->
+            val key = item.filePath ?: item.uri?.toString() ?: item.title
+            selectedItems.containsKey(key)
+        }
         if (allVisibleSelected) {
-            filteredItems.forEach { selectedItems.remove(itemKey(it)) }
+            filteredItems.forEach { item ->
+                val key = item.filePath ?: item.uri?.toString() ?: item.title
+                selectedItems.remove(key)
+            }
             btnSelectAllToggle.text = "Select All"
         } else {
-            filteredItems.forEach { selectedItems[itemKey(it)] = it }
+            filteredItems.forEach { item ->
+                val key = item.filePath ?: item.uri?.toString() ?: item.title
+                selectedItems[key] = item
+            }
             btnSelectAllToggle.text = "Clear All"
         }
         btnSend.text = "SEND (${selectedItems.size})"
@@ -493,7 +530,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showItemActionDialog(item: ShareItem) {
-        val isSelected = selectedItems.containsKey(itemKey(item))
+        val key = item.filePath ?: item.uri?.toString() ?: item.title
+        val isSelected = selectedItems.containsKey(key)
         val selectLabel = if (isSelected) "Deselect" else "Select for Send"
         val lower = item.title.lowercase(Locale.US)
         val isApk = item.isApp || lower.endsWith(".apk") ||
@@ -517,8 +555,7 @@ class MainActivity : AppCompatActivity() {
         }
         actions.add("Share File")
         actions.add("Open with External App")
-        // Installed apps (packageName != null) can't be deleted as files
-        if (item.packageName == null && (item.filePath != null || item.uri != null)) {
+        if (!item.isApp && (!item.filePath.isNullOrBlank() || item.uri != null)) {
             actions.add("Delete File")
         }
 
@@ -540,23 +577,13 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // ---------------------------------------------------------------- photo / video / audio
-
-    /** Decodes a downscaled bitmap so large photos can't cause OutOfMemoryError. */
-    private fun decodeSampledBitmap(uri: Uri, maxDim: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        var sample = 1
-        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-    }
-
     private fun viewPhotoInApp(item: ShareItem) {
         val uri = resolvePlayableUri(item) ?: return
         ioExecutor.execute {
             val bitmap: Bitmap? = try {
-                decodeSampledBitmap(uri, 2048)
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream)
+                }
             } catch (_: Exception) {
                 null
             }
@@ -578,7 +605,11 @@ class MainActivity : AppCompatActivity() {
                     setOnClickListener { dialog.dismiss() }
                 }
                 val imageView = ImageView(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f
+                    )
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setImageBitmap(bitmap)
                 }
@@ -609,25 +640,28 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Delete File")
             .setMessage("Delete ${item.title}?")
             .setPositiveButton("Delete") { _, _ ->
-                val ok = try {
-                    val uri = item.uri
-                    if (uri != null && uri.scheme == "content") {
-                        contentResolver.delete(uri, null, null) > 0
-                    } else {
-                        item.filePath?.let { File(it).delete() } ?: false
+                var deleted = false
+                if (!item.filePath.isNullOrBlank()) {
+                    val file = File(item.filePath)
+                    if (file.exists()) {
+                        deleted = file.delete()
                     }
-                } catch (_: Exception) {
-                    false
                 }
-                if (ok) {
-                    selectedItems.remove(itemKey(item))
-                    pickedItems.remove(item)
+                if (!deleted && item.uri != null && item.uri.scheme == "content") {
+                    try {
+                        deleted = contentResolver.delete(item.uri, null, null) > 0
+                    } catch (_: Exception) {
+                    }
+                }
+                if (deleted) {
+                    val key = item.filePath ?: item.uri?.toString() ?: item.title
+                    selectedItems.remove(key)
                     btnSend.text = "SEND (${selectedItems.size})"
                     loadItemsForTab(currentTab)
                     updateStorageInfo()
                     Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "Could not delete this file", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Could not delete file", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -638,10 +672,10 @@ class MainActivity : AppCompatActivity() {
         if (!item.filePath.isNullOrBlank()) {
             val f = File(item.filePath)
             if (f.exists()) {
-                try {
-                    return FileProvider.getUriForFile(this, "${packageName}.fileprovider", f)
-                } catch (_: IllegalArgumentException) {
-                    // File is outside the paths declared in file_paths.xml — fall back to its own uri
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    FileProvider.getUriForFile(this, "${packageName}.fileprovider", f)
+                } else {
+                    Uri.fromFile(f)
                 }
             }
         }
@@ -662,18 +696,28 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
         }
         val videoView = VideoView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
             setVideoURI(uri)
             val controller = MediaController(this@MainActivity)
             controller.setAnchorView(this)
             setMediaController(controller)
         }
         btnClose.setOnClickListener {
-            try { videoView.stopPlayback() } catch (_: Exception) {}
+            try {
+                videoView.stopPlayback()
+            } catch (_: Exception) {
+            }
             dialog.dismiss()
         }
         dialog.setOnDismissListener {
-            try { videoView.stopPlayback() } catch (_: Exception) {}
+            try {
+                videoView.stopPlayback()
+            } catch (_: Exception) {
+            }
         }
         container.addView(btnClose)
         container.addView(videoView)
@@ -682,10 +726,12 @@ class MainActivity : AppCompatActivity() {
         videoView.setOnPreparedListener { videoView.start() }
     }
 
+    // Non-blocking async preparation so main thread never freezes on large audio files
     private fun playAudioInApp(item: ShareItem) {
         stopAudioPlayer()
         val uri = resolvePlayableUri(item) ?: return
         try {
+            updateStatus("Loading music: ${item.title}...")
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -694,22 +740,23 @@ class MainActivity : AppCompatActivity() {
                         .build()
                 )
                 setDataSource(this@MainActivity, uri)
-                setOnPreparedListener {
-                    it.start()
+                setOnPreparedListener { player ->
+                    player.start()
+                    currentPlayingTitle = item.title
                     updateStatus("Playing music: ${item.title}")
+                }
+                setOnErrorListener { _, _, _ ->
+                    Toast.makeText(this@MainActivity, "Cannot play audio file", Toast.LENGTH_SHORT).show()
+                    stopAudioPlayer()
+                    true
                 }
                 setOnCompletionListener {
                     currentPlayingTitle = null
                     updateStatus("Finished playing: ${item.title}")
                 }
-                setOnErrorListener { _, _, _ ->
-                    updateStatus("Audio error while playing ${item.title}")
-                    true
-                }
-                prepareAsync() // doesn't block the main thread
+                prepareAsync()
             }
             audioPlayer = mp
-            currentPlayingTitle = item.title
 
             val dialog = AlertDialog.Builder(this)
                 .setTitle("Now Playing")
@@ -730,8 +777,7 @@ class MainActivity : AppCompatActivity() {
                         player.start()
                         updateStatus("Playing music: ${item.title}")
                     }
-                } catch (_: IllegalStateException) {
-                    // Not prepared yet — ignore the tap
+                } catch (_: Exception) {
                 }
             }
         } catch (ex: Exception) {
@@ -751,12 +797,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resolvePlayableUri(item: ShareItem): Uri? {
-        item.uri?.let { return it }
         if (!item.filePath.isNullOrBlank()) {
             val f = File(item.filePath)
             if (f.exists()) return Uri.fromFile(f)
         }
-        return null
+        return item.uri
     }
 
     private fun installApkItem(item: ShareItem) {
@@ -808,7 +853,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun highlightActiveTab(tabMap: Map<String, Button>, activeKey: String) {
         tabMap.forEach { (key, btn) ->
-            btn.setBackgroundColor(Color.parseColor(if (key == activeKey) "#10B981" else "#0A5936"))
+            btn.setBackgroundColor(
+                Color.parseColor(if (key == activeKey) "#10B981" else "#0A5936")
+            )
         }
     }
 
@@ -817,8 +864,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSendReceiveChooserDialog() {
-        val summary = "Sent: ${sentCount.get()} | Received: ${receivedCount.get()} | " +
-            "Total: ${formatSize(totalTransferredBytes.get())}"
+        val summary = "Sent: ${sentCount.get()} | Received: ${receivedCount.get()} | Total: ${formatSize(totalTransferredBytes.get())}"
         val options = arrayOf(
             "Send selected files (${selectedItems.size})",
             "Receive mode (Continuous auto-save)",
@@ -834,7 +880,8 @@ class MainActivity : AppCompatActivity() {
                     1 -> btnReceive.performClick()
                     2 -> startQrScanner()
                     3 -> {
-                        if (audioPlayer != null) stopAudioPlayer() else promptDirectIpOrConnect()
+                        if (audioPlayer != null) stopAudioPlayer()
+                        else promptDirectIpOrConnect()
                     }
                 }
             }
@@ -842,8 +889,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleItemSelection(item: ShareItem) {
-        val key = itemKey(item)
-        if (selectedItems.containsKey(key)) selectedItems.remove(key) else selectedItems[key] = item
+        val key = item.filePath ?: item.uri?.toString() ?: item.title
+        if (selectedItems.containsKey(key)) {
+            selectedItems.remove(key)
+        } else {
+            selectedItems[key] = item
+        }
         btnSend.text = "SEND (${selectedItems.size})"
         itemAdapter.notifyDataSetChanged()
     }
@@ -859,15 +910,6 @@ class MainActivity : AppCompatActivity() {
         } catch (ex: Exception) {
             Toast.makeText(this, "No app found: ${ex.message}", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    // ---------------------------------------------------------------- storage / listing
-
-    private fun freeBytes(): Long = try {
-        val stat = StatFs(Environment.getExternalStorageDirectory().path)
-        stat.availableBlocksLong * stat.blockSizeLong
-    } catch (_: Exception) {
-        Long.MAX_VALUE
     }
 
     private fun updateStorageInfo() {
@@ -897,30 +939,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun queryNameAndSize(uri: Uri): Pair<String, Long> {
-        var name = "File_${System.currentTimeMillis()}"
-        var size = 0L
-        try {
-            contentResolver.query(uri, null, null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val s = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (n >= 0) c.getString(n)?.let { name = it }
-                    if (s >= 0 && !c.isNull(s)) size = c.getLong(s)
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return Pair(name, size)
-    }
-
-    private fun queryDisplayName(uri: Uri): String? = try {
-        contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null }
-    } catch (_: Exception) {
-        null
-    }
-
     private fun loadItemsForTab(tab: String) {
         ioExecutor.execute {
             val loaded = mutableListOf<ShareItem>()
@@ -931,13 +949,10 @@ class MainActivity : AppCompatActivity() {
                     "VIDEO" -> loadMediaItems(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video/*", loaded)
                     "PHOTO" -> loadMediaItems(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*", loaded)
                     "MUSIC" -> loadMediaItems(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio/*", loaded)
-                    "FILES" -> {
-                        loaded.addAll(pickedItems)
-                        loadMediaItems(MediaStore.Files.getContentUri("external"), "*/*", loaded)
-                    }
+                    "FILES" -> loadDocumentAndDownloadFiles(loaded)
                 }
             } catch (ex: Exception) {
-                runOnUiThread { updateStatus("Load info ($tab): ${ex.message}") }
+                updateStatus("Load info ($tab): ${ex.message}")
             }
 
             runOnUiThread {
@@ -961,7 +976,7 @@ class MainActivity : AppCompatActivity() {
         for (appInfo in packages) {
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             if (isSystem) continue
-            val label = pm.getApplicationLabel(appInfo).toString()
+            val label = pm.getApplicationLabel(appInfo)?.toString() ?: appInfo.packageName
             val apkPath = appInfo.sourceDir ?: continue
             val apkFile = File(apkPath)
             if (!apkFile.exists()) continue
@@ -1007,38 +1022,86 @@ class MainActivity : AppCompatActivity() {
                 val size = cursor.getLong(sizeCol)
                 val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: defaultMime else defaultMime
                 val path = if (dataCol >= 0) cursor.getString(dataCol) else null
-                val contentUri = Uri.withAppendedPath(collectionUri, id.toString())
+                val contentUri = ContentUris.withAppendedPath(collectionUri, id.toString())
                 out.add(ShareItem(name, size, mime, contentUri, path))
             }
         }
     }
 
+    private fun loadDocumentAndDownloadFiles(out: MutableList<ShareItem>) {
+        // 1. Include persisted SAF documents picked by the user (works on Android 13+)
+        for (perm in contentResolver.persistedUriPermissions) {
+            if (perm.isReadPermission) {
+                querySingleDocumentUri(perm.uri)?.let { out.add(it) }
+            }
+        }
+
+        // 2. Query MediaStore Downloads on Android 10+ (accessible without broad storage permission)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            loadMediaItems(MediaStore.Downloads.EXTERNAL_CONTENT_URI, "*/*", out)
+        } else {
+            loadMediaItems(MediaStore.Files.getContentUri("external"), "*/*", out)
+        }
+    }
+
+    private fun querySingleDocumentUri(uri: Uri): ShareItem? {
+        return try {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return null
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                val name = if (nameIdx >= 0) cursor.getString(nameIdx) else (uri.lastPathSegment ?: "Document")
+                val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                val mime = contentResolver.getType(uri) ?: guessMimeType(name)
+                ShareItem(
+                    title = name,
+                    sizeBytes = size,
+                    mimeType = mime,
+                    uri = uri,
+                    filePath = null,
+                    isApp = mime == "application/vnd.android.package-archive"
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun loadReceivedItems(out: MutableList<ShareItem>) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // Files we saved through MediaStore are listed through MediaStore too
-            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(
+                MediaStore.Downloads._ID,
+                MediaStore.Downloads.DISPLAY_NAME,
+                MediaStore.Downloads.SIZE,
+                MediaStore.Downloads.MIME_TYPE,
+                MediaStore.Downloads.RELATIVE_PATH
+            )
+            val selection = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf("%ZenderX%")
             contentResolver.query(
-                collection,
-                arrayOf(
-                    MediaStore.MediaColumns._ID,
-                    MediaStore.MediaColumns.DISPLAY_NAME,
-                    MediaStore.MediaColumns.SIZE,
-                    MediaStore.MediaColumns.MIME_TYPE
-                ),
-                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
-                arrayOf("${Environment.DIRECTORY_DOWNLOADS}/ZenderX%"),
-                "${MediaStore.MediaColumns.DATE_ADDED} DESC"
-            )?.use { c ->
-                while (c.moveToNext()) {
-                    val id = c.getLong(0)
-                    val name = c.getString(1) ?: "File_$id"
-                    val mime = c.getString(3) ?: realMimeType(name)
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                "${MediaStore.Downloads.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.SIZE)
+                val mimeCol = cursor.getColumnIndex(MediaStore.Downloads.MIME_TYPE)
+
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val name = cursor.getString(nameCol) ?: "Received_$id"
+                    val size = cursor.getLong(sizeCol)
+                    val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: guessMimeType(name) else guessMimeType(name)
+                    val contentUri = ContentUris.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id.toString())
                     out.add(
                         ShareItem(
                             title = name,
-                            sizeBytes = c.getLong(2),
+                            sizeBytes = size,
                             mimeType = mime,
-                            uri = ContentUris.withAppendedId(collection, id),
+                            uri = contentUri,
                             filePath = null,
                             isApp = mime == "application/vnd.android.package-archive"
                         )
@@ -1053,7 +1116,7 @@ class MainActivity : AppCompatActivity() {
             if (dir.exists() && dir.isDirectory) {
                 dir.listFiles()?.sortedByDescending { it.lastModified() }?.forEach { file ->
                     if (file.isFile) {
-                        val mime = realMimeType(file.name)
+                        val mime = guessMimeType(file.name)
                         out.add(
                             ShareItem(
                                 title = file.name,
@@ -1070,9 +1133,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun realMimeType(fileName: String): String {
-        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    private fun guessMimeType(fileName: String): String {
+        val lower = fileName.lowercase(Locale.US)
+        return when {
+            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".avi") || lower.endsWith(".3gp") -> "video/*"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp") -> "image/*"
+            lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".wav") || lower.endsWith(".ogg") -> "audio/*"
+            lower.endsWith(".apk") -> "application/vnd.android.package-archive"
+            lower.endsWith(".pdf") -> "application/pdf"
+            else -> "*/*"
+        }
     }
 
     private fun filterItems(query: String) {
@@ -1086,25 +1156,33 @@ class MainActivity : AppCompatActivity() {
         itemAdapter.notifyDataSetChanged()
     }
 
-    // ---------------------------------------------------------------- QR
-
-    /** Generates a real, scannable QR code (needs com.google.zxing:core). */
-    private fun generateSimpleDeviceQr() {
+    /**
+     * Generates a real, scannable QR code using ZXing QRCodeWriter.
+     */
+    private fun generateRealDeviceQr() {
         val deviceName = Build.MODEL ?: "ZenderX-Device"
         val ipHint = connectedPeerIp ?: "192.168.49.1"
         val payload = "ZENDERX_P2P|$deviceName|$ipHint|$transferPort"
         tvQrInfo.text = "Device: $deviceName (Port $transferPort)"
 
+        val size = dp(180).coerceAtLeast(240)
         try {
-            val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, 512, 512)
-            val w = matrix.width
-            val h = matrix.height
-            val pixels = IntArray(w * h) { i ->
-                if (matrix.get(i % w, i / w)) Color.BLACK else Color.WHITE
+            val writer = QRCodeWriter()
+            val bitMatrix = writer.encode(payload, BarcodeFormat.QR_CODE, size, size)
+            val width = bitMatrix.width
+            val height = bitMatrix.height
+            val pixels = IntArray(width * height)
+            for (y in 0 until height) {
+                val offset = y * width
+                for (x in 0 until width) {
+                    pixels[offset + x] = if (bitMatrix[x, y]) Color.BLACK else Color.WHITE
+                }
             }
-            ivQrCode.setImageBitmap(Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888))
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bmp.setPixels(pixels, 0, width, 0, 0, width, height)
+            ivQrCode.setImageBitmap(bmp)
         } catch (ex: Exception) {
-            updateStatus("QR error: ${ex.message}")
+            tvQrInfo.text = "QR Error: ${ex.message}"
         }
     }
 
@@ -1132,20 +1210,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleScannedQrData(raw: String) {
         updateStatus("QR connected: $raw")
-        val ipRegex = Regex("\\d+\\.\\d+\\.\\d+\\.\\d+")
         val parts = raw.split("|")
         if (parts.size >= 2 && parts[0] == "ZENDERX_P2P") {
             tvConnectionHeader.text = "Connected: ${parts[1]}"
-            if (parts.size >= 3 && parts[2].matches(ipRegex)) {
+            if (parts.size >= 3 && parts[2].matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+"))) {
                 connectedPeerIp = parts[2]
             }
-        } else if (raw.trim().matches(ipRegex)) {
+        } else if (raw.trim().matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+"))) {
             connectedPeerIp = raw.trim()
         }
         discoverPeers()
     }
-
-    // ---------------------------------------------------------------- Wi-Fi Direct
 
     @SuppressLint("MissingPermission")
     private fun setupWifiDirect() {
@@ -1181,7 +1256,7 @@ class MainActivity : AppCompatActivity() {
                                 if (!isGroupOwner && !ownerIp.isNullOrBlank()) {
                                     connectedPeerIp = ownerIp
                                 }
-                                generateSimpleDeviceQr()
+                                generateRealDeviceQr()
                                 startReceiveServerIfNeeded()
                                 toggleConnectionPanel(show = false)
                                 updateStatus("Connected! Ready to send or receive.")
@@ -1193,7 +1268,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            // Wi-Fi P2P broadcasts are system broadcasts, so the receiver doesn't need to be exported
             registerReceiver(p2pReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
@@ -1224,7 +1298,9 @@ class MainActivity : AppCompatActivity() {
             requestNeededPermissions()
             return
         }
-        val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
+        val config = WifiP2pConfig().apply {
+            deviceAddress = device.deviceAddress
+        }
         wifiP2pManager?.connect(p2pChannel, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 updateStatus("Connecting to ${device.deviceName}...")
@@ -1236,229 +1312,338 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    // ---------------------------------------------------------------- receiving
-
     /**
-     * Continuous receive server. One bad client never kills the server:
-     * every client is handled inside its own try/catch.
+     * Resilient Continuous Receive Server:
+     * - Outer loop stays alive even if a single client fails or disconnects midway.
+     * - Prompts receiver for explicit Accept / Decline authorization before saving files.
+     * - Validates fileCount bounds and throws IOException on truncated streams.
      */
     private fun startReceiveServerIfNeeded() {
-        if (serverRunning) return
-        serverRunning = true
+        if (!serverRunning.compareAndSet(false, true)) return
+
         ioExecutor.execute {
-            var ss: ServerSocket? = null
             try {
-                ss = ServerSocket().apply {
+                val server = ServerSocket().apply {
                     reuseAddress = true
                     bind(InetSocketAddress(transferPort))
                 }
-                serverSocket = ss
-                while (!isFinishing && !ss.isClosed) {
+                activeServerSocket = server
+
+                while (!isFinishing && serverRunning.get()) {
                     val client = try {
-                        ss.accept()
-                    } catch (ex: Exception) {
-                        if (ss.isClosed) break
+                        server.accept()
+                    } catch (_: Exception) {
+                        if (!serverRunning.get() || isFinishing) break
                         continue
                     }
-                    handleClient(client)
+
+                    // Handle each client safely inside the loop so one failed transfer never kills the server
+                    try {
+                        client.use { sock ->
+                            sock.soTimeout = 30_000
+                            val remoteIp = sock.inetAddress?.hostAddress ?: "Unknown"
+                            val input = DataInputStream(BufferedInputStream(sock.getInputStream(), streamBufferSize))
+                            val output = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
+
+                            val fileCount = input.readInt()
+                            if (fileCount <= 0 || fileCount > maxFilesPerBatch) {
+                                output.writeBoolean(false)
+                                output.flush()
+                                throw IOException("Invalid file batch count: $fileCount")
+                            }
+
+                            val accepted = requestUserReceiveApproval(remoteIp, fileCount)
+                            output.writeBoolean(accepted)
+                            output.flush()
+
+                            if (!accepted) {
+                                updateStatus("Declined transfer from $remoteIp")
+                                return@use
+                            }
+
+                            if (remoteIp != "127.0.0.1" && remoteIp != "Unknown") {
+                                connectedPeerIp = remoteIp
+                            }
+
+                            runOnUiThread {
+                                showBigSpeedDashboard(
+                                    direction = "RECEIVING $fileCount FILE(S)",
+                                    fileName = "Incoming transfer from $remoteIp...",
+                                    speedMb = 0.0,
+                                    percent = 0
+                                )
+                            }
+
+                            for (i in 0 until fileCount) {
+                                val rawName = input.readUTF()
+                                val fileSize = input.readLong()
+                                if (fileSize < 0L) {
+                                    throw IOException("Invalid negative file size for $rawName")
+                                }
+                                val safeName = sanitizeIncomingFileName(rawName)
+                                val savedLabel = saveIncomingFileStreamOnce(
+                                    fileName = safeName,
+                                    fileSize = fileSize,
+                                    input = input,
+                                    itemIndex = i,
+                                    totalItems = fileCount
+                                )
+                                receivedCount.incrementAndGet()
+                                totalTransferredBytes.addAndGet(fileSize)
+
+                                runOnUiThread {
+                                    updateStatus("Received (${i + 1}/$fileCount): $savedLabel")
+                                    updateStorageInfo()
+                                    if (currentTab == "RECEIVED") {
+                                        loadItemsForTab("RECEIVED")
+                                    }
+                                }
+                            }
+
+                            runOnUiThread {
+                                tvBigTransferDirection.text = "RECEIVED COMPLETE ✓"
+                                tvBigProgressPercent.text = "100%"
+                                bigProgressBar.progress = 100
+                                scheduleDashboardHide()
+                            }
+                        }
+                    } catch (clientEx: Exception) {
+                        runOnUiThread {
+                            speedDashboardCard.visibility = View.GONE
+                            updateStatus("Transfer interrupted: ${clientEx.message}")
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Incomplete transfer discarded: ${clientEx.message}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 }
             } catch (ex: Exception) {
-                if (!isFinishing) updateStatus("Receiver socket note: ${ex.message}")
+                if (!isFinishing && serverRunning.get()) {
+                    updateStatus("Receiver server error: ${ex.message}")
+                }
             } finally {
-                try { ss?.close() } catch (_: Exception) {}
-                serverSocket = null
-                serverRunning = false
+                serverRunning.set(false)
+                try {
+                    activeServerSocket?.close()
+                } catch (_: Exception) {
+                }
+                activeServerSocket = null
             }
         }
     }
 
-    /** Asks the user to accept or decline an incoming batch. Blocks the IO thread (max 30 s). */
-    private fun askAcceptIncoming(senderName: String, count: Int): Boolean {
+    private fun requestUserReceiveApproval(senderIp: String, fileCount: Int): Boolean {
+        if (isFinishing) return false
         val latch = CountDownLatch(1)
-        val accepted = AtomicBoolean(false)
-        val dialogHolder = arrayOfNulls<AlertDialog>(1)
+        val approved = AtomicBoolean(false)
 
         runOnUiThread {
             if (isFinishing) {
                 latch.countDown()
                 return@runOnUiThread
             }
-            dialogHolder[0] = AlertDialog.Builder(this)
-                .setTitle("Incoming files")
-                .setMessage("$senderName wants to send you $count file(s). Accept?")
+            AlertDialog.Builder(this)
+                .setTitle("Incoming Files")
+                .setMessage("Device ($senderIp) wants to send $fileCount file(s). Accept?")
                 .setCancelable(false)
                 .setPositiveButton("Accept") { _, _ ->
-                    accepted.set(true)
+                    approved.set(true)
                     latch.countDown()
                 }
-                .setNegativeButton("Decline") { _, _ -> latch.countDown() }
+                .setNegativeButton("Decline") { _, _ ->
+                    approved.set(false)
+                    latch.countDown()
+                }
                 .show()
         }
 
-        val answered = latch.await(30, TimeUnit.SECONDS)
-        if (!answered) runOnUiThread { dialogHolder[0]?.dismiss() }
-        return accepted.get()
+        latch.await(25, TimeUnit.SECONDS)
+        return approved.get()
     }
 
-    private fun handleClient(client: Socket) {
-        try {
-            client.use {
-                client.soTimeout = 30_000
-                val remoteIp = client.inetAddress?.hostAddress
-                val input = DataInputStream(BufferedInputStream(client.getInputStream(), streamBufferSize))
-                val output = DataOutputStream(BufferedOutputStream(client.getOutputStream()))
-
-                // Handshake
-                if (input.readUTF() != PROTOCOL_MAGIC) throw IOException("Unknown sender")
-                val senderName = input.readUTF().take(60)
-                val fileCount = input.readInt()
-                if (fileCount !in 1..MAX_FILES_PER_BATCH) throw IOException("Invalid file count")
-
-                val accepted = askAcceptIncoming(senderName, fileCount)
-                output.writeBoolean(accepted)
-                output.flush()
-                if (!accepted) {
-                    updateStatus("Declined transfer from $senderName")
-                    return
-                }
-
-                if (!remoteIp.isNullOrBlank() && remoteIp != "127.0.0.1") {
-                    connectedPeerIp = remoteIp
-                }
-
-                runOnUiThread {
-                    showBigSpeedDashboard("RECEIVING $fileCount FILE(S)", "Incoming transfer...", 0.0, 0)
-                }
-
-                for (i in 0 until fileCount) {
-                    val fileName = sanitizeFileName(input.readUTF())
-                    val fileSize = input.readLong()
-                    if (fileSize < 0L) throw IOException("Invalid file size")
-                    if (fileSize > freeBytes()) throw IOException("Not enough storage space")
-
-                    val savedName = saveIncomingFile(fileName, fileSize, input, i, fileCount)
-                    receivedCount.incrementAndGet()
-                    totalTransferredBytes.addAndGet(fileSize)
-                    runOnUiThread {
-                        updateStatus("Received (${i + 1}/$fileCount): $savedName")
-                        updateStorageInfo()
-                        if (currentTab == "RECEIVED") loadItemsForTab("RECEIVED")
-                    }
-                }
-
-                runOnUiThread {
-                    tvBigTransferDirection.text = "RECEIVED COMPLETE ✓"
-                    tvBigProgressPercent.text = "100%"
-                    bigProgressBar.progress = 100
-                    speedDashboardCard.removeCallbacks(hideDashboardRunnable)
-                    speedDashboardCard.postDelayed(hideDashboardRunnable, 3500L)
-                }
-            }
-        } catch (ex: Exception) {
-            runOnUiThread {
-                speedDashboardCard.visibility = View.GONE
-                updateStatus("Receive failed: ${ex.message}")
-            }
-        }
-    }
-
-    /** Saves ONE copy of the incoming file. Returns the final saved name. */
-    private fun saveIncomingFile(
+    /**
+     * Writes incoming file ONCE:
+     * - On Android 10 (Q)+: writes strictly via MediaStore Downloads (with IS_PENDING until verified complete).
+     * - On Android 9 and below: writes directly to Downloads/ZenderX with collision numbering.
+     * - Throws IOException and deletes partial data if stream ends before remaining == 0.
+     */
+    private fun saveIncomingFileStreamOnce(
         fileName: String,
         fileSize: Long,
         input: DataInputStream,
         itemIndex: Int,
         totalItems: Int
     ): String {
-        val progress = progressReporter("RECEIVING", fileName, fileSize, itemIndex, totalItems, false)
+        val mime = guessMimeType(fileName)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = contentResolver
+            val uniqueName = resolveUniqueMediaStoreName(fileName)
             val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, realMimeType(fileName))
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ZenderX")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
+                put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ZenderX")
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("Cannot create file")
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("Failed to create MediaStore entry for $uniqueName")
+
             try {
-                val os = resolver.openOutputStream(uri) ?: throw IOException("Cannot open file for writing")
-                BufferedOutputStream(os, streamBufferSize).use { copyExactly(input, it, fileSize, progress) }
-                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
-            } catch (e: Exception) {
-                // Never leave a half-written file behind
-                try { resolver.delete(uri, null, null) } catch (_: Exception) {}
-                throw e
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    BufferedOutputStream(out, streamBufferSize).use { bos ->
+                        streamExactBytesWithProgress(
+                            input = input,
+                            bos = bos,
+                            fileSize = fileSize,
+                            displayName = uniqueName,
+                            itemIndex = itemIndex,
+                            totalItems = totalItems
+                        )
+                        bos.flush()
+                    }
+                } ?: throw IOException("Cannot open output stream for $uniqueName")
+
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, doneValues, null, null)
+                return uniqueName
+            } catch (ex: Exception) {
+                try {
+                    contentResolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw ex
             }
-            return queryDisplayName(uri) ?: fileName
         } else {
             val outDir = File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                 "ZenderX"
             )
             if (!outDir.exists()) outDir.mkdirs()
-            val outFile = uniqueFile(outDir, fileName)
+            val outFile = resolveUniqueLocalFile(outDir, fileName)
+
             try {
-                BufferedOutputStream(FileOutputStream(outFile), streamBufferSize).use {
-                    copyExactly(input, it, fileSize, progress)
+                FileOutputStream(outFile).use { fos ->
+                    BufferedOutputStream(fos, streamBufferSize).use { bos ->
+                        streamExactBytesWithProgress(
+                            input = input,
+                            bos = bos,
+                            fileSize = fileSize,
+                            displayName = outFile.name,
+                            itemIndex = itemIndex,
+                            totalItems = totalItems
+                        )
+                        bos.flush()
+                    }
                 }
-            } catch (e: Exception) {
-                outFile.delete()
-                throw e
+                return outFile.name
+            } catch (ex: Exception) {
+                if (outFile.exists()) {
+                    outFile.delete()
+                }
+                throw ex
             }
-            return outFile.name
         }
     }
 
-    /** Copies exactly [fileSize] bytes; throws if the connection ends early. */
-    private fun copyExactly(
+    private fun streamExactBytesWithProgress(
         input: DataInputStream,
-        out: OutputStream,
+        bos: BufferedOutputStream,
         fileSize: Long,
-        onProgress: (Long) -> Unit
+        displayName: String,
+        itemIndex: Int,
+        totalItems: Int
     ) {
-        val buffer = ByteArray(streamBufferSize)
         var remaining = fileSize
-        var done = 0L
-        while (remaining > 0) {
+        var receivedForItem = 0L
+        val buffer = ByteArray(streamBufferSize)
+        val startTime = System.nanoTime()
+        var lastUiUpdate = startTime
+
+        while (remaining > 0L) {
             val toRead = minOf(buffer.size.toLong(), remaining).toInt()
             val read = input.read(buffer, 0, toRead)
-            if (read == -1) throw IOException("Connection lost — file incomplete")
-            out.write(buffer, 0, read)
+            if (read == -1) {
+                break
+            }
+            bos.write(buffer, 0, read)
             remaining -= read.toLong()
-            done += read.toLong()
-            onProgress(done)
+            receivedForItem += read.toLong()
+
+            val now = System.nanoTime()
+            if (now - lastUiUpdate >= 200_000_000L) {
+                lastUiUpdate = now
+                val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
+                val speedMb = (receivedForItem / (1024.0 * 1024.0)) / elapsedSec
+                val overallPct = if (fileSize > 0L) {
+                    (((itemIndex.toDouble() + (receivedForItem.toDouble() / fileSize.toDouble())) * 100.0) / totalItems.toDouble()).toInt()
+                } else {
+                    (((itemIndex + 1).toDouble() * 100.0) / totalItems.toDouble()).toInt()
+                }.coerceIn(0, 100)
+
+                runOnUiThread {
+                    showBigSpeedDashboard(
+                        direction = "RECEIVING (${itemIndex + 1}/$totalItems)",
+                        fileName = displayName,
+                        speedMb = speedMb,
+                        percent = overallPct
+                    )
+                }
+            }
         }
-        out.flush()
+
+        if (remaining > 0L) {
+            throw IOException("Connection dropped early ($remaining bytes missing for $displayName)")
+        }
     }
 
-    private fun uniqueFile(dir: File, name: String): File {
-        var f = File(dir, name)
-        if (!f.exists()) return f
-        val base = name.substringBeforeLast('.', name)
-        val ext = name.substringAfterLast('.', "")
-        var i = 1
-        while (true) {
-            f = File(dir, if (ext.isEmpty()) "$base ($i)" else "$base ($i).$ext")
-            if (!f.exists()) return f
-            i++
+    private fun resolveUniqueLocalFile(dir: File, desiredName: String): File {
+        var candidate = File(dir, desiredName)
+        if (!candidate.exists()) return candidate
+        val dotIdx = desiredName.lastIndexOf('.')
+        val base = if (dotIdx > 0) desiredName.substring(0, dotIdx) else desiredName
+        val ext = if (dotIdx > 0) desiredName.substring(dotIdx) else ""
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "${base}_($counter)$ext")
+            counter++
         }
+        return candidate
     }
 
-    /** Keeps Amharic and other Unicode names; only removes characters that are illegal in file names. */
-    private fun sanitizeFileName(raw: String): String {
-        var n = raw.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trimStart('.')
-        if (n.isEmpty()) n = "file_${System.currentTimeMillis()}"
-        if (n.length > 120) {
-            val ext = n.substringAfterLast('.', "").take(10)
-            n = n.take(100) + if (ext.isNotEmpty()) ".$ext" else ""
+    private fun resolveUniqueMediaStoreName(desiredName: String): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return desiredName
+        var candidate = desiredName
+        val dotIdx = desiredName.lastIndexOf('.')
+        val base = if (dotIdx > 0) desiredName.substring(0, dotIdx) else desiredName
+        val ext = if (dotIdx > 0) desiredName.substring(dotIdx) else ""
+        var counter = 1
+
+        while (mediaStoreFileExists(candidate)) {
+            candidate = "${base}_($counter)$ext"
+            counter++
         }
-        return n
+        return candidate
     }
 
-    // ---------------------------------------------------------------- sending
+    private fun mediaStoreFileExists(fileName: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val projection = arrayOf(MediaStore.Downloads._ID)
+        val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
+        val args = arrayOf(fileName, "%ZenderX%")
+        contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            args,
+            null
+        )?.use { cursor ->
+            return cursor.count > 0
+        }
+        return false
+    }
 
     private fun sendSelectedFilesToPeer(hostIp: String) {
         val toSend = selectedItems.values.toList()
@@ -1468,56 +1653,88 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 progressBar.visibility = View.VISIBLE
                 progressBar.progress = 0
-                showBigSpeedDashboard("SENDING ${toSend.size} FILE(S)", "Connecting to $hostIp...", 0.0, 0)
-                updateStatus("Sending ${toSend.size} item(s) to $hostIp...")
+                showBigSpeedDashboard(
+                    direction = "WAITING FOR APPROVAL",
+                    fileName = "Asking $hostIp to accept ${toSend.size} file(s)...",
+                    speedMb = 0.0,
+                    percent = 0
+                )
+                updateStatus("Waiting for $hostIp to accept ${toSend.size} item(s)...")
             }
 
             try {
                 Socket().use { socket ->
                     socket.sendBufferSize = streamBufferSize
+                    socket.soTimeout = 30_000
                     socket.connect(InetSocketAddress(hostIp, transferPort), 8000)
-                    socket.soTimeout = 60_000
-                    val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), streamBufferSize))
-                    val reply = DataInputStream(socket.getInputStream())
 
-                    // Handshake: the receiver must accept first
-                    out.writeUTF(PROTOCOL_MAGIC)
-                    out.writeUTF(Build.MODEL ?: "Android")
+                    val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), streamBufferSize))
+                    val inAck = DataInputStream(BufferedInputStream(socket.getInputStream()))
+
                     out.writeInt(toSend.size)
                     out.flush()
-                    runOnUiThread { tvBigFileName.text = "Waiting for receiver to accept..." }
-                    if (!reply.readBoolean()) throw IOException("Receiver declined the transfer")
+
+                    val accepted = inAck.readBoolean()
+                    if (!accepted) {
+                        runOnUiThread {
+                            progressBar.visibility = View.GONE
+                            speedDashboardCard.visibility = View.GONE
+                            updateStatus("Receiver declined the transfer")
+                            Toast.makeText(this, "Transfer declined by receiver", Toast.LENGTH_SHORT).show()
+                        }
+                        return@execute
+                    }
 
                     val buffer = ByteArray(streamBufferSize)
 
                     toSend.forEachIndexed { idx, item ->
-                        val cleanName = transferFileName(item)
-                        val (stream, totalBytes) = openItemStreamAndSize(item)
+                        val cleanName = sanitizeTransferFileName(item)
+                        val streamInfo = openItemStreamAndSize(item)
+                        val totalBytes = streamInfo.second
 
                         out.writeUTF(cleanName)
                         out.writeLong(totalBytes)
 
-                        val progress = progressReporter("SENDING", cleanName, totalBytes, idx, toSend.size, true)
                         var sentForItem = 0L
-                        stream.use { raw ->
-                            BufferedInputStream(raw, streamBufferSize).use { bis ->
+                        val startTime = System.nanoTime()
+                        var lastUiUpdate = startTime
+
+                        streamInfo.first.use { rawStream ->
+                            BufferedInputStream(rawStream, streamBufferSize).use { bis ->
                                 while (true) {
                                     val read = bis.read(buffer)
                                     if (read == -1) break
                                     out.write(buffer, 0, read)
                                     sentForItem += read.toLong()
-                                    progress(sentForItem)
+
+                                    val now = System.nanoTime()
+                                    if (now - lastUiUpdate >= 200_000_000L) {
+                                        lastUiUpdate = now
+                                        val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                        val speedMb = (sentForItem / (1024.0 * 1024.0)) / elapsedSec
+                                        val overallPct = if (totalBytes > 0L) {
+                                            (((idx.toDouble() + (sentForItem.toDouble() / totalBytes.toDouble())) * 100.0) / toSend.size.toDouble()).toInt()
+                                        } else {
+                                            (((idx + 1).toDouble() * 100.0) / toSend.size.toDouble()).toInt()
+                                        }.coerceIn(0, 100)
+
+                                        runOnUiThread {
+                                            progressBar.progress = overallPct
+                                            showBigSpeedDashboard(
+                                                direction = "SENDING (${idx + 1}/${toSend.size})",
+                                                fileName = cleanName,
+                                                speedMb = speedMb,
+                                                percent = overallPct
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        if (sentForItem != totalBytes) {
-                            throw IOException("File changed while sending: $cleanName")
                         }
                         out.flush()
                         sentCount.incrementAndGet()
                         totalTransferredBytes.addAndGet(sentForItem)
                     }
-                    out.flush()
                 }
 
                 runOnUiThread {
@@ -1530,8 +1747,7 @@ class MainActivity : AppCompatActivity() {
                     tvBigProgressPercent.text = "100%"
                     bigProgressBar.progress = 100
                     updateStatus("All ${toSend.size} item(s) sent! (${formatSize(totalTransferredBytes.get())} total)")
-                    speedDashboardCard.removeCallbacks(hideDashboardRunnable)
-                    speedDashboardCard.postDelayed(hideDashboardRunnable, 3500L)
+                    scheduleDashboardHide()
                 }
             } catch (ex: Exception) {
                 runOnUiThread {
@@ -1543,57 +1759,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Returns a throttled callback (max ~5 UI updates per second) that reports speed and percent. */
-    private fun progressReporter(
-        verb: String,
-        fileName: String,
-        fileSize: Long,
-        idx: Int,
-        total: Int,
-        updateMainBar: Boolean
-    ): (Long) -> Unit {
-        val startTime = System.nanoTime()
-        var lastUiUpdate = startTime
-        return { done ->
-            val now = System.nanoTime()
-            if (now - lastUiUpdate >= 200_000_000L) {
-                lastUiUpdate = now
-                val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
-                val speedMb = (done / (1024.0 * 1024.0)) / elapsedSec
-                val fraction = if (fileSize > 0L) done.toFloat() / fileSize.toFloat() else 1f
-                val pct = (((idx + fraction) * 100f) / total).toInt().coerceIn(0, 100)
-                runOnUiThread {
-                    if (updateMainBar) progressBar.progress = pct
-                    showBigSpeedDashboard("$verb (${idx + 1}/$total)", fileName, speedMb, pct)
-                }
+    private fun scheduleDashboardHide() {
+        hideDashboardRunnable?.let { speedDashboardCard.removeCallbacks(it) }
+        val runnable = Runnable {
+            if (!isFinishing && !isDestroyed) {
+                speedDashboardCard.visibility = View.GONE
             }
         }
+        hideDashboardRunnable = runnable
+        speedDashboardCard.postDelayed(runnable, 3500L)
     }
 
-    private fun showBigSpeedDashboard(
-        direction: String,
-        fileName: String,
-        speedMb: Double,
-        percent: Int
-    ) {
-        speedDashboardCard.removeCallbacks(hideDashboardRunnable)
-        speedDashboardCard.visibility = View.VISIBLE
-        tvBigTransferDirection.text = direction
-        tvBigSpeedValue.text = String.format(Locale.US, "%.1f MB/s", speedMb)
-        tvBigProgressPercent.text = "$percent%"
-        tvBigFileName.text = fileName
-        bigProgressBar.progress = percent
+    /**
+     * Preserves Unicode / Amharic characters while blocking path traversal (/ and \).
+     */
+    private fun sanitizeTransferFileName(item: ShareItem): String {
+        val rawBase = if (item.isApp) item.title.substringBefore(" (") else item.title
+        val safeBase = sanitizeIncomingFileName(rawBase)
+        return if (item.isApp && !safeBase.endsWith(".apk", ignoreCase = true)) "$safeBase.apk" else safeBase
     }
 
-    private fun transferFileName(item: ShareItem): String {
-        // Installed apps are titled "Label (package)"; real files keep their full name
-        val base = if (item.isApp && item.packageName != null) {
-            item.title.substringBeforeLast(" (")
-        } else {
-            item.title
-        }
-        val clean = sanitizeFileName(base)
-        return if (item.isApp && !clean.endsWith(".apk", ignoreCase = true)) "$clean.apk" else clean
+    private fun sanitizeIncomingFileName(rawName: String): String {
+        val cleaned = rawName
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace("\u0000", "")
+            .trim()
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file_${System.currentTimeMillis()}" else cleaned
     }
 
     private fun openItemStreamAndSize(item: ShareItem): Pair<InputStream, Long> {
@@ -1606,70 +1798,73 @@ class MainActivity : AppCompatActivity() {
         val uri = item.uri ?: throw IllegalStateException("No readable source for ${item.title}")
         val stream = contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Unable to open stream for ${item.title}")
-        val size = if (item.sizeBytes > 0L) {
-            item.sizeBytes
-        } else {
+        val size = if (item.sizeBytes > 0L) item.sizeBytes else {
             try {
-                contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                contentResolver.openAssetFileDescriptor(uri, "r")?.length ?: 0L
             } catch (_: Exception) {
-                -1L
+                0L
             }
-        }
-        if (size < 0L) {
-            stream.close()
-            throw IllegalStateException("Unknown file size for ${item.title}")
         }
         return Pair(stream, size)
     }
 
-    // ---------------------------------------------------------------- permissions
-
-    /** Wi-Fi Direct only needs its own permission; media permissions are separate. */
-    private fun wifiPermissions(): Array<String> =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    private fun hasWifiDirectPermissions(): Boolean {
+        val perms = requiredPermissions()
+        return perms.all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
         }
+    }
 
-    private fun mediaPermissions(): Array<String> =
+    private fun requiredPermissions(): Array<String> {
+        val list = mutableListOf(
+            Manifest.permission.ACCESS_WIFI_STATE,
+            Manifest.permission.CHANGE_WIFI_STATE,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(
-                Manifest.permission.READ_MEDIA_IMAGES,
-                Manifest.permission.READ_MEDIA_VIDEO,
-                Manifest.permission.READ_MEDIA_AUDIO
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+            list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            list.add(Manifest.permission.READ_MEDIA_IMAGES)
+            list.add(Manifest.permission.READ_MEDIA_VIDEO)
+            list.add(Manifest.permission.READ_MEDIA_AUDIO)
         } else {
-            // Android 9 and below also need WRITE to save received files
-            arrayOf(
-                Manifest.permission.READ_EXTERNAL_STORAGE,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            )
+            list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
-
-    private fun hasWifiDirectPermissions(): Boolean = wifiPermissions().all {
-        ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        return list.toTypedArray()
     }
 
     private fun requestNeededPermissions() {
-        val missing = (wifiPermissions() + mediaPermissions()).filter {
+        val missing = requiredPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isNotEmpty()) {
-            permissionLauncher.launch(missing.toTypedArray())
+            if (ActivityCompat.shouldShowRequestPermissionRationale(this, missing.first())) {
+                permissionLauncher.launch(missing.toTypedArray())
+            } else {
+                permissionLauncher.launch(missing.toTypedArray())
+            }
         }
     }
 
-    // ---------------------------------------------------------------- misc
-
-    /** Safe to call from any thread. */
     private fun updateStatus(msg: String) {
-        runOnUiThread { tvStatus.text = "Status: $msg" }
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                tvStatus.text = "Status: $msg"
+            }
+        }
     }
 
     override fun onDestroy() {
+        hideDashboardRunnable?.let { speedDashboardCard.removeCallbacks(it) }
+        hideDashboardRunnable = null
+
+        serverRunning.set(false)
+        try {
+            activeServerSocket?.close()
+        } catch (_: Exception) {
+        }
+        activeServerSocket = null
+
         stopAudioPlayer()
         p2pReceiver?.let {
             try {
@@ -1677,8 +1872,6 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
         }
-        // Close the server socket so the port is free next time the app starts
-        try { serverSocket?.close() } catch (_: Exception) {}
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -1699,9 +1892,12 @@ class MainActivity : AppCompatActivity() {
             val titleView = row.findViewById<TextView>(android.R.id.text1)
             val subView = row.findViewById<TextView>(android.R.id.text2)
 
-            val isSelected = selectedItems.containsKey(itemKey(item))
+            val key = item.filePath ?: item.uri?.toString() ?: item.title
+            val isSelected = selectedItems.containsKey(key)
 
-            row.setBackgroundColor(Color.parseColor(if (isSelected) "#0F2E24" else "#121619"))
+            row.setBackgroundColor(
+                Color.parseColor(if (isSelected) "#0F2E24" else "#121619")
+            )
 
             val prefix = if (isSelected) "☑ " else "☐ "
             titleView.text = "$prefix${item.title}"
