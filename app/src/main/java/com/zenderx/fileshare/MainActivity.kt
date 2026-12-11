@@ -1,11 +1,12 @@
 package com.zenderx.fileshare
+
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.BroadcastReceiver
-// import android.content.ContentUris
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -62,12 +63,10 @@ import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.graphics.drawable.toBitmap
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
+import com.google.android.gms.ads.AdError
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
@@ -76,6 +75,8 @@ import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -264,7 +265,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         try {
             setContentView(R.layout.activity_main)
-             MobileAds.initialize(this) {}
+            MobileAds.initialize(this) {}
             loadInterstitialAd()
             bindViews()
             setupBigSpeedDashboardAndControls()
@@ -445,9 +446,10 @@ class MainActivity : AppCompatActivity() {
 
         parentLayout.addView(speedDashboardCard, listIndex)
         parentLayout.addView(selectionBar, listIndex + 1)
-            val banner = AdView(this).apply {
+
+        val banner = AdView(this).apply {
             setAdSize(AdSize.BANNER)
-            adUnitId = "ca-app-pub-3940256099942544/6300978111"
+            adUnitId = "ca-app-pub-7108393771865616/6194733949"
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -457,7 +459,7 @@ class MainActivity : AppCompatActivity() {
             loadAd(AdRequest.Builder().build())
         }
         bannerAdView = banner
-        parentLayout.addView(banner)    
+        parentLayout.addView(banner)
     }
 
     // ===== ሳጥን ረድፍ (Grid) =====
@@ -1102,11 +1104,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        bannerAdView?.resume()
         val pending = pendingInstallItem
         if (pending != null && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())) {
             pendingInstallItem = null
             installApkItem(pending)
         }
+    }
+
+    override fun onPause() {
+        bannerAdView?.pause()
+        super.onPause()
     }
 
     private fun highlightActiveTab(tabMap: Map<String, Button>, activeKey: String) {
@@ -2102,7 +2110,7 @@ class MainActivity : AppCompatActivity() {
                     bigProgressBar.progress = 100
                     updateStatus("All ${toSend.size} item(s) sent! (${formatSize(totalTransferredBytes.get())} total)")
                     scheduleDashboardHide()
-                     showInterstitialIfReady()
+                    showInterstitialIfReady()
                 }
             } catch (ex: Exception) {
                 runOnUiThread {
@@ -2250,11 +2258,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
     private fun loadInterstitialAd() {
         val adRequest = AdRequest.Builder().build()
         InterstitialAd.load(
             this,
-            "ca-app-pub-3940256099942544/1033173712",
+            "ca-app-pub-7108393771865616/4893260566",
             adRequest,
             object : InterstitialAdLoadCallback() {
                 override fun onAdLoaded(ad: InterstitialAd) {
@@ -2277,7 +2286,7 @@ class MainActivity : AppCompatActivity() {
                     loadInterstitialAd()
                 }
 
-                override fun onAdFailedToShowFullScreenContent(error: com.google.android.gms.ads.AdError) {
+                override fun onAdFailedToShowFullScreenContent(error: AdError) {
                     interstitialAd = null
                     loadInterstitialAd()
                 }
