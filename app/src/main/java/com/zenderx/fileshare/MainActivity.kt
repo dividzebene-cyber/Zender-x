@@ -1717,7 +1717,7 @@ class MainActivity : AppCompatActivity() {
                                     tvBigProgressPercent.text = "100%"
                                     bigProgressBar.progress = 100
                                     scheduleDashboardHide()
-                                                               showInterstitialIfReady()
+                                    showInterstitialIfReady()
                                 }
                             } finally {
                                 endTransferBoost()
@@ -2102,6 +2102,7 @@ class MainActivity : AppCompatActivity() {
                     bigProgressBar.progress = 100
                     updateStatus("All ${toSend.size} item(s) sent! (${formatSize(totalTransferredBytes.get())} total)")
                     scheduleDashboardHide()
+                     showInterstitialIfReady()
                 }
             } catch (ex: Exception) {
                 runOnUiThread {
