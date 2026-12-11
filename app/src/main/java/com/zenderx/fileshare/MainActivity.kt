@@ -2298,6 +2298,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        bannerAdView?.destroy()
+        bannerAdView = null
+
         hideDashboardRunnable?.let { speedDashboardCard.removeCallbacks(it) }
         hideDashboardRunnable = null
 
