@@ -1,5 +1,4 @@
 package com.zenderx.fileshare
-
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -446,6 +445,19 @@ class MainActivity : AppCompatActivity() {
 
         parentLayout.addView(speedDashboardCard, listIndex)
         parentLayout.addView(selectionBar, listIndex + 1)
+            val banner = AdView(this).apply {
+            setAdSize(AdSize.BANNER)
+            adUnitId = "ca-app-pub-3940256099942544/6300978111"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(dp(10), dp(4), dp(10), dp(4))
+            }
+            loadAd(AdRequest.Builder().build())
+        }
+        bannerAdView = banner
+        parentLayout.addView(banner)    
     }
 
     // ===== ሳጥን ረድፍ (Grid) =====
