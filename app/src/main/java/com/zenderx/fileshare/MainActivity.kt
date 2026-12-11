@@ -107,7 +107,8 @@ class MainActivity : AppCompatActivity() {
     private val streamBufferSize = 256 * 1024
     private val socketBufferSize = 1024 * 1024
     private val maxFilesPerBatch = 500
-
+    private var bannerAdView: AdView? = null
+    private var interstitialAd: InterstitialAd? = null
     private lateinit var tvStorageInfo: TextView
     private lateinit var btnQrConnect: Button
     private lateinit var tabReceived: Button
