@@ -256,6 +256,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         try {
             setContentView(R.layout.activity_main)
+             MobileAds.initialize(this) {}
+            loadInterstitialAd()
             bindViews()
             setupBigSpeedDashboardAndControls()
             setupGrid()
