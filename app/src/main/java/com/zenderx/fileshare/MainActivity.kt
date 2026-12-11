@@ -2248,6 +2248,43 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+    private fun loadInterstitialAd() {
+        val adRequest = AdRequest.Builder().build()
+        InterstitialAd.load(
+            this,
+            "ca-app-pub-3940256099942544/1033173712",
+            adRequest,
+            object : InterstitialAdLoadCallback() {
+                override fun onAdLoaded(ad: InterstitialAd) {
+                    interstitialAd = ad
+                }
+
+                override fun onAdFailedToLoad(error: LoadAdError) {
+                    interstitialAd = null
+                }
+            }
+        )
+    }
+
+    private fun showInterstitialIfReady() {
+        val ad = interstitialAd
+        if (ad != null) {
+            ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+                override fun onAdDismissedFullScreenContent() {
+                    interstitialAd = null
+                    loadInterstitialAd()
+                }
+
+                override fun onAdFailedToShowFullScreenContent(error: com.google.android.gms.ads.AdError) {
+                    interstitialAd = null
+                    loadInterstitialAd()
+                }
+            }
+            ad.show(this)
+        } else {
+            loadInterstitialAd()
+        }
+    }
 
     override fun onDestroy() {
         hideDashboardRunnable?.let { speedDashboardCard.removeCallbacks(it) }
