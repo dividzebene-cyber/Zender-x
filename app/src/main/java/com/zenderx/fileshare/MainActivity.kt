@@ -1717,6 +1717,7 @@ class MainActivity : AppCompatActivity() {
                                     tvBigProgressPercent.text = "100%"
                                     bigProgressBar.progress = 100
                                     scheduleDashboardHide()
+                                                               showInterstitialIfReady()
                                 }
                             } finally {
                                 endTransferBoost()
