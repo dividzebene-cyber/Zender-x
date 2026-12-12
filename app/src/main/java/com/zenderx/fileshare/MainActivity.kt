@@ -2370,3 +2370,348 @@ class MainActivity : AppCompatActivity() {
         val uri = item.uri ?: return 0L
         return try {
             contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+                    } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun openItemStream(item: ShareItem): InputStream {
+        val path = item.filePath
+        if (!path.isNullOrBlank()) {
+            val f = File(path)
+            if (f.exists() && f.canRead()) {
+                return FileInputStream(f)
+            }
+        }
+        val uri = item.uri ?: throw IllegalStateException("No readable source for ${item.title}")
+        return contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Unable to open stream for ${item.title}")
+    }
+
+    // ፍጥነት፦ ስክሪን እንዳይጠፋና Wi-Fi እንዳይዘገይ (WAKE_LOCK ከሌለ በጸጥታ ይዘለላል)
+    @Suppress("DEPRECATION")
+    private fun beginTransferBoost() {
+        if (activeTransfers.incrementAndGet() == 1) {
+            runOnUiThread {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "ZenderX:transfer")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun endTransferBoost() {
+        if (activeTransfers.decrementAndGet() <= 0) {
+            activeTransfers.set(0)
+            runOnUiThread {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            try {
+                wifiLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {
+            }
+            wifiLock = null
+        }
+    }
+
+    // ===== ፈቃዶች =====
+
+    private fun isGranted(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    // Wi-Fi Direct ለመጠቀም የሚያስፈልገው ብቻ (የፎቶ ፈቃድ ራዳሩን አይከለክልም)
+    private fun hasWifiDirectPermissions(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            isGranted(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            isGranted(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    // ለአንድ ትር የሚያስፈልግ የሚዲያ ፈቃድ
+    private fun mediaPermissionsFor(tab: String): List<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            when (tab) {
+                "PHOTO" -> listOf(Manifest.permission.READ_MEDIA_IMAGES)
+                "VIDEO" -> listOf(Manifest.permission.READ_MEDIA_VIDEO)
+                "MUSIC" -> listOf(Manifest.permission.READ_MEDIA_AUDIO)
+                else -> emptyList()
+            }
+        } else {
+            if (tab == "PHOTO" || tab == "VIDEO" || tab == "MUSIC" || tab == "FILES") {
+                listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+            } else {
+                emptyList()
+            }
+        }
+    }
+
+    private fun hasMediaAccess(tab: String): Boolean {
+        val needed = mediaPermissionsFor(tab)
+        if (needed.isEmpty()) return true
+        if (needed.all { isGranted(it) }) return true
+        // አንድሮይድ 14፦ "የተመረጡ ፎቶዎች ብቻ" ከፊል መዳረሻ
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            (tab == "PHOTO" || tab == "VIDEO") &&
+            isGranted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun ensureMediaPermission(tab: String) {
+        if (hasMediaAccess(tab)) return
+        val toAsk = mutableListOf<String>()
+        toAsk.addAll(mediaPermissionsFor(tab))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            (tab == "PHOTO" || tab == "VIDEO")
+        ) {
+            toAsk.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        }
+        if (toAsk.isNotEmpty()) {
+            permissionLauncher.launch(toAsk.toTypedArray())
+        }
+    }
+
+    private fun showOpenSettingsDialog() {
+        if (isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle("Permission needed")
+            .setMessage("Open App settings → Permissions, then allow 'Photos and videos' / 'Music and audio' for ZenderX.")
+            .setPositiveButton("Open Settings") { _, _ ->
+                waitingForSettings = true
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null)
+                    )
+                )
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun allRuntimePermissions(): Array<String> {
+        val list = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            list.add(Manifest.permission.READ_MEDIA_IMAGES)
+            list.add(Manifest.permission.READ_MEDIA_VIDEO)
+            list.add(Manifest.permission.READ_MEDIA_AUDIO)
+        } else {
+            list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            list.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        }
+        return list.toTypedArray()
+    }
+
+    private fun requestNeededPermissions() {
+        val missing = allRuntimePermissions().filter { !isGranted(it) }
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun updateStatus(msg: String) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                tvStatus.text = "Status: $msg"
+            }
+        }
+    }
+        // ===== ማስታወቂያ =====
+
+    private fun loadInterstitialAd() {
+        InterstitialAd.load(
+            this,
+            interstitialUnitId,
+            AdRequest.Builder().build(),
+            object : InterstitialAdLoadCallback() {
+                override fun onAdLoaded(ad: InterstitialAd) {
+                    interstitialAd = ad
+                }
+
+                override fun onAdFailedToLoad(error: LoadAdError) {
+                    interstitialAd = null
+                }
+            }
+        )
+    }
+
+    // ማስተላለፍ ሲያልቅ፤ በ2 ደቂቃ ውስጥ ቢበዛ አንድ ጊዜ
+    private fun showInterstitialIfReady() {
+        if (isFinishing || isDestroyed) return
+        val now = System.currentTimeMillis()
+        if (now - lastInterstitialTime < 120_000L) return
+
+        val ad = interstitialAd
+        if (ad != null) {
+            ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+                override fun onAdDismissedFullScreenContent() {
+                    interstitialAd = null
+                    loadInterstitialAd()
+                }
+
+                override fun onAdFailedToShowFullScreenContent(error: AdError) {
+                    interstitialAd = null
+                    loadInterstitialAd()
+                }
+            }
+            lastInterstitialTime = now
+            ad.show(this)
+        } else {
+            loadInterstitialAd()
+        }
+    }
+
+    override fun onDestroy() {
+        bannerAdView?.destroy()
+        bannerAdView = null
+
+        hideDashboardRunnable?.let { speedDashboardCard.removeCallbacks(it) }
+        hideDashboardRunnable = null
+
+        serverRunning.set(false)
+        try {
+            activeServerSocket?.close()
+        } catch (_: Exception) {
+        }
+        activeServerSocket = null
+
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        }
+        wifiLock = null
+
+        stopAudioPlayer()
+        p2pReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {
+            }
+        }
+        thumbExecutor.shutdownNow()
+        ioExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    // ዝርዝር (ሙዚቃ፣ ፋይሎች፣ የተቀበሉ)፦ ለዘፈንና ለቪዲዮ ▶ ቁልፍ አለው
+    private inner class ShareItemAdapter(
+        ctx: Context,
+        private val items: List<ShareItem>
+    ) : ArrayAdapter<ShareItem>(ctx, 0, items) {
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val holder: ListHolder = (convertView?.tag as? ListHolder) ?: createListRow()
+            val item = items[position]
+            holder.item = item
+
+            val isSelected = selectedItems.containsKey(itemKey(item))
+
+            holder.root.setBackgroundColor(
+                Color.parseColor(if (isSelected) "#0F2E24" else "#121619")
+            )
+
+            holder.check.text = if (isSelected) "☑" else "☐"
+            holder.check.setTextColor(Color.parseColor(if (isSelected) "#34D399" else "#94A3B8"))
+
+            holder.title.text = item.title
+            holder.title.setTextColor(Color.parseColor(if (isSelected) "#34D399" else "#F8FAFC"))
+
+            holder.sub.text = "${formatSize(item.sizeBytes)} • Tap to select"
+
+            holder.play.visibility =
+                if (isVideoItem(item) || isAudioItem(item)) View.VISIBLE else View.GONE
+
+            return holder.root
+        }
+    }
+
+    // ሳጥን ረድፍ (ፎቶ፣ ቪዲዮ፣ አፕ)፦ ድንክዬ ምስል + ✓ ምልክት + ለቪዲዮ ▶
+    private inner class MediaGridAdapter(
+        ctx: Context,
+        private val items: List<ShareItem>
+    ) : ArrayAdapter<ShareItem>(ctx, 0, items) {
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val holder: GridHolder = (convertView?.tag as? GridHolder) ?: createGridCell()
+            val item = items[position]
+            holder.item = item
+            val key = itemKey(item)
+            val size = cellSizePx()
+
+            holder.root.layoutParams = AbsListView.LayoutParams(size, size)
+
+            // አፕ፦ አዶ በመሃል፤ ፎቶ/ቪዲዮ፦ ሙሉ ምስል
+            if (item.isApp) {
+                holder.image.scaleType = ImageView.ScaleType.FIT_CENTER
+                holder.image.setPadding(dp(16), dp(16), dp(16), dp(26))
+            } else {
+                holder.image.scaleType = ImageView.ScaleType.CENTER_CROP
+                holder.image.setPadding(0, 0, 0, 0)
+            }
+
+            holder.caption.text = when {
+                item.isApp -> item.title.substringBefore(" (")
+                isVideoItem(item) -> "▶ ${formatSize(item.sizeBytes)}"
+                else -> formatSize(item.sizeBytes)
+            }
+
+            val selected = selectedItems.containsKey(key)
+            holder.tint.visibility = if (selected) View.VISIBLE else View.GONE
+            holder.badge.text = if (selected) "✓" else ""
+            holder.badge.background = circleDrawable(
+                if (selected) "#10B981" else "#66000000",
+                "#FFFFFF"
+            )
+
+            holder.play.visibility = if (isVideoItem(item)) View.VISIBLE else View.GONE
+            holder.glyph.visibility = View.GONE
+
+            // ድንክዬ ምስል፦ ከማስቀመጫ ወይም ከበስተጀርባ መጫን
+            holder.image.tag = key
+            val cached = thumbCache.get(key)
+            if (cached != null) {
+                holder.image.setImageBitmap(cached)
+            } else {
+                holder.image.setImageDrawable(null)
+                thumbExecutor.execute {
+                    val bmp = loadThumbnailBitmap(item, size)
+                    if (bmp != null) {
+                        thumbCache.put(key, bmp)
+                    }
+                    runOnUiThread {
+                        if (holder.image.tag == key) {
+                            if (bmp != null) {
+                                holder.image.setImageBitmap(bmp)
+                            } else if (!item.isApp && !isVideoItem(item)) {
+                                holder.glyph.visibility = View.VISIBLE
+                            }
+                        }
+                    }
+                }
+            }
+
+            return holder.root
+        }
+    }
+}
