@@ -1,0 +1,26 @@
+name: Build Signed Release
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > app/release.jks
+      - uses: gradle/actions/setup-gradle@v4
+      - run: |
+          ./gradlew assembleRelease bundleRelease \
+            -Pandroid.injected.signing.store.file=$(pwd)/app/release.jks \
+            -Pandroid.injected.signing.store.password=ZenderX2026 \
+            -Pandroid.injected.signing.key.alias=zenderx \
+            -Pandroid.injected.signing.key.password=ZenderX2026
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZenderX-Signed-Release
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/bundle/release/*.aab
