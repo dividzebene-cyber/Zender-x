@@ -13,7 +13,13 @@ jobs:
           echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > app/release.jks
       - uses: gradle/actions/setup-gradle@v4
       - run: |
-          ./gradlew assembleRelease bundleRelease \
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          $GRADLE_CMD assembleRelease bundleRelease \
             -Pandroid.injected.signing.store.file=$(pwd)/app/release.jks \
             -Pandroid.injected.signing.store.password=ZenderX2026 \
             -Pandroid.injected.signing.key.alias=zenderx \
