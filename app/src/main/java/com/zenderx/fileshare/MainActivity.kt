@@ -6,7 +6,6 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.BroadcastReceiver
-import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -20,6 +19,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.ThumbnailUtils
 import android.net.MacAddress
@@ -115,8 +115,30 @@ class MainActivity : AppCompatActivity() {
     private val streamBufferSize = 256 * 1024
     private val socketBufferSize = 1024 * 1024
     private val maxFilesPerBatch = 500
+
+    // ===== ማስታወቂያ (AdMob) =====
     private var bannerAdView: AdView? = null
     private var interstitialAd: InterstitialAd? = null
+    private var lastInterstitialTime = 0L
+
+    // ሙከራ (debug) ግንባታ ላይ የGoogle ናሙና መታወቂያ፤ እውነተኛ (release) ግንባታ ላይ እውነተኛው
+    private val useTestAds: Boolean
+        get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+    private val bannerUnitId: String
+        get() = if (useTestAds) {
+            "ca-app-pub-3940256099942544/6300978111"
+        } else {
+            "ca-app-pub-7108393771865616/6194733949"
+        }
+
+    private val interstitialUnitId: String
+        get() = if (useTestAds) {
+            "ca-app-pub-3940256099942544/1033173712"
+        } else {
+            "ca-app-pub-7108393771865616/4893260566"
+        }
+
     private lateinit var tvStorageInfo: TextView
     private lateinit var btnQrConnect: Button
     private lateinit var tabReceived: Button
@@ -158,8 +180,22 @@ class MainActivity : AppCompatActivity() {
         val image: ImageView,
         val tint: View,
         val badge: TextView,
-        val caption: TextView
-    )
+        val caption: TextView,
+        val play: TextView,
+        val glyph: TextView
+    ) {
+        var item: ShareItem? = null
+    }
+
+    private class ListHolder(
+        val root: LinearLayout,
+        val check: TextView,
+        val title: TextView,
+        val sub: TextView,
+        val play: TextView
+    ) {
+        var item: ShareItem? = null
+    }
 
     // ድንክዬ ምስሎች ማስቀመጫ (ደግመው እንዳይጫኑ)
     private val thumbCache = object : LruCache<String, Bitmap>(
@@ -202,6 +238,9 @@ class MainActivity : AppCompatActivity() {
     private var pendingInstallItem: ShareItem? = null
     private var hideDashboardRunnable: Runnable? = null
 
+    // ከSettings ስንመለስ ዝርዝሩን ለማደስ
+    private var waitingForSettings = false
+
     // ፍጥነት፦ ማስተላለፍ ሲካሄድ ስክሪንና Wi-Fi እንዳይተኙ
     private var wifiLock: WifiManager.WifiLock? = null
     private val activeTransfers = AtomicInteger(0)
@@ -210,6 +249,9 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         updateStorageInfo()
+        if (!hasMediaAccess(currentTab)) {
+            showOpenSettingsDialog()
+        }
         loadItemsForTab(currentTab)
     }
 
@@ -279,7 +321,7 @@ class MainActivity : AppCompatActivity() {
             generateRealDeviceQr()
             startReceiveServerIfNeeded()
             loadItemsForTab("APP")
-            updateStatus("Ready — Tap items to select multiple, hold for Play/Install")
+            updateStatus("Ready — Tap items to select multiple, hold for more options")
         } catch (ex: Exception) {
             Toast.makeText(this, "Startup error: ${ex.message}", Toast.LENGTH_LONG).show()
         }
@@ -295,6 +337,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun itemKey(item: ShareItem): String {
         return item.filePath ?: item.uri?.toString() ?: item.title
+    }
+
+    private fun isVideoItem(item: ShareItem): Boolean {
+        val lower = item.title.lowercase(Locale.US)
+        return item.mimeType.startsWith("video/") ||
+            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".3gp") ||
+            lower.endsWith(".avi") || lower.endsWith(".webm")
+    }
+
+    private fun isAudioItem(item: ShareItem): Boolean {
+        val lower = item.title.lowercase(Locale.US)
+        return item.mimeType.startsWith("audio/") ||
+            lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".wav") ||
+            lower.endsWith(".ogg") || lower.endsWith(".aac") || lower.endsWith(".flac")
+    }
+
+    // ▶ ሲነካ ቪዲዮ ወይም ሙዚቃ ወዲያው ይጫወታል
+    private fun playItemInApp(item: ShareItem) {
+        when {
+            isVideoItem(item) -> playVideoInApp(item)
+            isAudioItem(item) -> playAudioInApp(item)
+        }
     }
 
     private fun bindViews() {
@@ -338,7 +402,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvHint = TextView(this).apply {
-            text = "Tap = Select • Hold = Play/Install"
+            text = "Tap = Select • ▶ = Play • Hold = More"
             setTextColor(Color.parseColor("#A7F3D0"))
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -447,9 +511,10 @@ class MainActivity : AppCompatActivity() {
         parentLayout.addView(speedDashboardCard, listIndex)
         parentLayout.addView(selectionBar, listIndex + 1)
 
+        // ባነር ማስታወቂያ (ከታች)
         val banner = AdView(this).apply {
             setAdSize(AdSize.BANNER)
-            adUnitId = "ca-app-pub-7108393771865616/6194733949"
+            adUnitId = bannerUnitId
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -527,6 +592,17 @@ class MainActivity : AppCompatActivity() {
             )
             scaleType = ImageView.ScaleType.CENTER_CROP
         }
+        val glyph = TextView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            gravity = Gravity.CENTER
+            text = "🖼"
+            textSize = 30f
+            setTextColor(Color.parseColor("#64748B"))
+            visibility = View.GONE
+        }
         val tint = View(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -548,6 +624,15 @@ class MainActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(4), dp(2), dp(4), dp(2))
         }
+        val play = TextView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER)
+            gravity = Gravity.CENTER
+            text = "▶"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            background = circleDrawable("#99000000", "#FFFFFF")
+            visibility = View.GONE
+        }
         val badge = TextView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 dp(24),
@@ -562,11 +647,70 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         }
         root.addView(image)
+        root.addView(glyph)
         root.addView(tint)
         root.addView(caption)
+        root.addView(play)
         root.addView(badge)
 
-        val holder = GridHolder(root, image, tint, badge, caption)
+        val holder = GridHolder(root, image, tint, badge, caption, play, glyph)
+        play.setOnClickListener {
+            holder.item?.let { playItemInApp(it) }
+        }
+        root.tag = holder
+        return holder
+    }
+
+    private fun createListRow(): ListHolder {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = AbsListView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val check = TextView(this).apply {
+            textSize = 20f
+            setPadding(0, 0, dp(10), 0)
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val title = TextView(this).apply {
+            textSize = 14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val sub = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
+        textCol.addView(title)
+        textCol.addView(sub)
+
+        val play = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                marginStart = dp(8)
+            }
+            gravity = Gravity.CENTER
+            text = "▶"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            background = circleDrawable("#117A4A", "#10B981")
+            visibility = View.GONE
+        }
+
+        root.addView(check)
+        root.addView(textCol)
+        root.addView(play)
+
+        val holder = ListHolder(root, check, title, sub, play)
+        play.setOnClickListener {
+            holder.item?.let { playItemInApp(it) }
+        }
         root.tag = holder
         return holder
     }
@@ -588,25 +732,70 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // አንድ መንገድ ቢከሽፍ ቀጣዩን ይሞክራል
     @Suppress("DEPRECATION")
     private fun loadMediaThumbnail(item: ShareItem, sizePx: Int): Bitmap? {
-        val isVideo = item.mimeType.startsWith("video/")
+        val isVideo = item.mimeType.startsWith("video/") || isVideoItem(item)
         val uri = item.uri
+
+        // 1) የሥርዓቱ ድንክዬ (አንድሮይድ 10+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri != null && uri.scheme == "content") {
             try {
                 return contentResolver.loadThumbnail(uri, Size(sizePx, sizePx), null)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
+
+        // 2) ከይዘቱ በቀጥታ መሳል
+        if (uri != null && uri.scheme == "content") {
+            try {
+                val bmp = if (isVideo) videoFrameFromUri(uri) else decodeSampledFromUri(uri, sizePx)
+                if (bmp != null) return scaleDown(bmp, sizePx)
+            } catch (_: Throwable) {
+            }
+        }
+
+        // 3) ከፋይል መንገድ
         val path = item.filePath
         if (path != null && File(path).exists()) {
-            return if (isVideo) {
-                ThumbnailUtils.createVideoThumbnail(path, MediaStore.Video.Thumbnails.MINI_KIND)
-            } else {
-                decodeSampledBitmap(path, sizePx)
+            try {
+                val bmp = if (isVideo) {
+                    ThumbnailUtils.createVideoThumbnail(path, MediaStore.Video.Thumbnails.MINI_KIND)
+                } else {
+                    decodeSampledBitmap(path, sizePx)
+                }
+                if (bmp != null) return bmp
+            } catch (_: Throwable) {
             }
         }
         return null
+    }
+
+    private fun videoFrameFromUri(uri: Uri): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(this, uri)
+            retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(0L)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun decodeSampledFromUri(uri: Uri, targetPx: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= targetPx && bounds.outHeight / (sample * 2) >= targetPx) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
     }
 
     private fun decodeSampledBitmap(path: String, targetPx: Int): Bitmap? {
@@ -618,6 +807,15 @@ class MainActivity : AppCompatActivity() {
         }
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         return BitmapFactory.decodeFile(path, opts)
+    }
+
+    private fun scaleDown(src: Bitmap, maxSide: Int): Bitmap {
+        val longest = maxOf(src.width, src.height)
+        if (longest <= maxSide || longest == 0) return src
+        val scale = maxSide.toFloat() / longest.toFloat()
+        val w = (src.width * scale).toInt().coerceAtLeast(1)
+        val h = (src.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(src, w, h, true)
     }
 
     private fun showBigSpeedDashboard(
@@ -664,7 +862,11 @@ class MainActivity : AppCompatActivity() {
                 applyTabLayout(tabName)
                 filteredItems.clear()
                 refreshLists()
-                loadItemsForTab(tabName)
+                if (hasMediaAccess(tabName)) {
+                    loadItemsForTab(tabName)
+                } else {
+                    ensureMediaPermission(tabName)
+                }
             }
         }
         highlightActiveTab(tabMap, "APP")
@@ -798,18 +1000,14 @@ class MainActivity : AppCompatActivity() {
         val lower = item.title.lowercase(Locale.US)
         val isApk = item.isApp || lower.endsWith(".apk") ||
             item.mimeType == "application/vnd.android.package-archive"
-        val isVideo = item.mimeType.startsWith("video/") ||
-            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".3gp") || lower.endsWith(".avi")
-        val isAudio = item.mimeType.startsWith("audio/") ||
-            lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".wav") || lower.endsWith(".ogg")
         val isImage = item.mimeType.startsWith("image/") ||
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
 
         val actions = mutableListOf<String>()
         actions.add(selectLabel)
 
-        if (isVideo) actions.add("Play Video in ZenderX")
-        if (isAudio) actions.add("Play Music in ZenderX")
+        if (isVideoItem(item)) actions.add("Play Video in ZenderX")
+        if (isAudioItem(item)) actions.add("Play Music in ZenderX")
         if (isImage) actions.add("View Photo in ZenderX")
         if (isApk) actions.add("Install APK")
         if (item.isApp && !item.packageName.isNullOrBlank() && item.packageName != packageName) {
@@ -1056,12 +1254,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ደህንነቱ የተጠበቀ የይዘት አድራሻ (content://) ይመረጣል
     private fun resolvePlayableUri(item: ShareItem): Uri? {
+        item.uri?.let { return it }
         if (!item.filePath.isNullOrBlank()) {
             val f = File(item.filePath)
             if (f.exists()) return Uri.fromFile(f)
         }
-        return item.uri
+        return null
     }
 
     private fun installApkItem(item: ShareItem) {
@@ -1109,6 +1309,11 @@ class MainActivity : AppCompatActivity() {
         if (pending != null && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())) {
             pendingInstallItem = null
             installApkItem(pending)
+        }
+        // ከSettings ሲመለሱ ዝርዝሩን እንደገና ጫን
+        if (waitingForSettings) {
+            waitingForSettings = false
+            loadItemsForTab(currentTab)
         }
     }
 
@@ -1228,6 +1433,11 @@ class MainActivity : AppCompatActivity() {
                 allTabItems.addAll(loaded)
                 btnSelectAllToggle.text = "Select All"
                 filterItems(etSearch.text?.toString().orEmpty())
+
+                if (loaded.isEmpty() && tab != "APP") {
+                    val reason = if (!hasMediaAccess(tab)) " — permission missing" else ""
+                    updateStatus("No items found in $tab$reason")
+                }
             }
         }
     }
@@ -1290,7 +1500,7 @@ class MainActivity : AppCompatActivity() {
                 val size = cursor.getLong(sizeCol)
                 val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: defaultMime else defaultMime
                 val path = if (dataCol >= 0) cursor.getString(dataCol) else null
-                val contentUri = ContentUris.withAppendedPath(collectionUri, id.toString())
+                val contentUri = Uri.withAppendedPath(collectionUri, id.toString())
                 out.add(ShareItem(name, size, mime, contentUri, path))
             }
         }
@@ -1361,7 +1571,7 @@ class MainActivity : AppCompatActivity() {
                     val name = cursor.getString(nameCol) ?: "Received_$id"
                     val size = cursor.getLong(sizeCol)
                     val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: guessMimeType(name) else guessMimeType(name)
-                    val contentUri = ContentUris.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id.toString())
+                    val contentUri = Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id.toString())
                     out.add(
                         ShareItem(
                             title = name,
@@ -2160,269 +2370,3 @@ class MainActivity : AppCompatActivity() {
         val uri = item.uri ?: return 0L
         return try {
             contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
-        } catch (_: Exception) {
-            0L
-        }
-    }
-
-    private fun openItemStream(item: ShareItem): InputStream {
-        if (!item.filePath.isNullOrBlank()) {
-            val f = File(item.filePath)
-            if (f.exists()) {
-                try {
-                    return FileInputStream(f)
-                } catch (_: Exception) {
-                }
-            }
-        }
-        val uri = item.uri ?: throw IllegalStateException("No readable source for ${item.title}")
-        return contentResolver.openInputStream(uri)
-            ?: throw IllegalStateException("Unable to open stream for ${item.title}")
-    }
-
-    // ፍጥነት፦ ስክሪን እንዳይጠፋና Wi-Fi እንዳይዘገይ (WAKE_LOCK ከሌለ በጸጥታ ይዘለላል)
-    @Suppress("DEPRECATION")
-    private fun beginTransferBoost() {
-        if (activeTransfers.incrementAndGet() == 1) {
-            runOnUiThread {
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
-            try {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
-                wifiLock = wm?.createWifiLock(mode, "ZenderX:transfer")?.apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun endTransferBoost() {
-        if (activeTransfers.decrementAndGet() <= 0) {
-            activeTransfers.set(0)
-            runOnUiThread {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
-            try {
-                wifiLock?.let { if (it.isHeld) it.release() }
-            } catch (_: Exception) {
-            }
-            wifiLock = null
-        }
-    }
-
-    private fun hasWifiDirectPermissions(): Boolean {
-        val perms = requiredPermissions()
-        return perms.all {
-            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
-        }
-    }
-
-    private fun requiredPermissions(): Array<String> {
-        val list = mutableListOf(
-            Manifest.permission.ACCESS_WIFI_STATE,
-            Manifest.permission.CHANGE_WIFI_STATE,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            list.add(Manifest.permission.READ_MEDIA_IMAGES)
-            list.add(Manifest.permission.READ_MEDIA_VIDEO)
-            list.add(Manifest.permission.READ_MEDIA_AUDIO)
-        } else {
-            list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-        return list.toTypedArray()
-    }
-
-    private fun requestNeededPermissions() {
-        val missing = requiredPermissions().filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) {
-            permissionLauncher.launch(missing.toTypedArray())
-        }
-    }
-
-    private fun updateStatus(msg: String) {
-        runOnUiThread {
-            if (!isFinishing && !isDestroyed) {
-                tvStatus.text = "Status: $msg"
-            }
-        }
-    }
-
-    private fun loadInterstitialAd() {
-        val adRequest = AdRequest.Builder().build()
-        InterstitialAd.load(
-            this,
-            "ca-app-pub-7108393771865616/4893260566",
-            adRequest,
-            object : InterstitialAdLoadCallback() {
-                override fun onAdLoaded(ad: InterstitialAd) {
-                    interstitialAd = ad
-                }
-
-                override fun onAdFailedToLoad(error: LoadAdError) {
-                    interstitialAd = null
-                }
-            }
-        )
-    }
-
-    private fun showInterstitialIfReady() {
-        val ad = interstitialAd
-        if (ad != null) {
-            ad.fullScreenContentCallback = object : FullScreenContentCallback() {
-                override fun onAdDismissedFullScreenContent() {
-                    interstitialAd = null
-                    loadInterstitialAd()
-                }
-
-                override fun onAdFailedToShowFullScreenContent(error: AdError) {
-                    interstitialAd = null
-                    loadInterstitialAd()
-                }
-            }
-            ad.show(this)
-        } else {
-            loadInterstitialAd()
-        }
-    }
-
-    override fun onDestroy() {
-        bannerAdView?.destroy()
-        bannerAdView = null
-
-        hideDashboardRunnable?.let { speedDashboardCard.removeCallbacks(it) }
-        hideDashboardRunnable = null
-
-        serverRunning.set(false)
-        try {
-            activeServerSocket?.close()
-        } catch (_: Exception) {
-        }
-        activeServerSocket = null
-
-        try {
-            wifiLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Exception) {
-        }
-        wifiLock = null
-
-        stopAudioPlayer()
-        p2pReceiver?.let {
-            try {
-                unregisterReceiver(it)
-            } catch (_: Exception) {
-            }
-        }
-        thumbExecutor.shutdownNow()
-        ioExecutor.shutdownNow()
-        super.onDestroy()
-    }
-
-    // ዝርዝር (ሙዚቃ፣ ፋይሎች፣ የተቀበሉ)
-    private inner class ShareItemAdapter(
-        ctx: Context,
-        private val items: List<ShareItem>
-    ) : ArrayAdapter<ShareItem>(ctx, 0, items) {
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val row = convertView ?: layoutInflater.inflate(
-                android.R.layout.simple_list_item_2,
-                parent,
-                false
-            )
-
-            val item = items[position]
-            val titleView = row.findViewById<TextView>(android.R.id.text1)
-            val subView = row.findViewById<TextView>(android.R.id.text2)
-
-            val isSelected = selectedItems.containsKey(itemKey(item))
-
-            row.setBackgroundColor(
-                Color.parseColor(if (isSelected) "#0F2E24" else "#121619")
-            )
-
-            val prefix = if (isSelected) "☑ " else "☐ "
-            titleView.text = "$prefix${item.title}"
-            titleView.setTextColor(Color.parseColor(if (isSelected) "#34D399" else "#F8FAFC"))
-            titleView.textSize = 14f
-
-            subView.text = "${formatSize(item.sizeBytes)} • Tap to select • Hold for Play/Install"
-            subView.setTextColor(Color.parseColor("#94A3B8"))
-            subView.textSize = 12f
-
-            return row
-        }
-    }
-
-    // ሳጥን ረድፍ (ፎቶ፣ ቪዲዮ፣ አፕ)፦ ድንክዬ ምስል + ✓ ምልክት
-    private inner class MediaGridAdapter(
-        ctx: Context,
-        private val items: List<ShareItem>
-    ) : ArrayAdapter<ShareItem>(ctx, 0, items) {
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val holder: GridHolder = (convertView?.tag as? GridHolder) ?: createGridCell()
-            val item = items[position]
-            val key = itemKey(item)
-            val size = cellSizePx()
-
-            holder.root.layoutParams = AbsListView.LayoutParams(size, size)
-
-            // አፕ፦ አዶ በመሃል፤ ፎቶ/ቪዲዮ፦ ሙሉ ምስል
-            if (item.isApp) {
-                holder.image.scaleType = ImageView.ScaleType.FIT_CENTER
-                holder.image.setPadding(dp(16), dp(16), dp(16), dp(26))
-            } else {
-                holder.image.scaleType = ImageView.ScaleType.CENTER_CROP
-                holder.image.setPadding(0, 0, 0, 0)
-            }
-
-            holder.caption.text = when {
-                item.isApp -> item.title.substringBefore(" (")
-                item.mimeType.startsWith("video/") -> "▶ ${formatSize(item.sizeBytes)}"
-                else -> formatSize(item.sizeBytes)
-            }
-
-            val selected = selectedItems.containsKey(key)
-            holder.tint.visibility = if (selected) View.VISIBLE else View.GONE
-            holder.badge.text = if (selected) "✓" else ""
-            holder.badge.background = circleDrawable(
-                if (selected) "#10B981" else "#66000000",
-                "#FFFFFF"
-            )
-
-            // ድንክዬ ምስል፦ ከማስቀመጫ ወይም ከበስተጀርባ መጫን
-            holder.image.tag = key
-            val cached = thumbCache.get(key)
-            if (cached != null) {
-                holder.image.setImageBitmap(cached)
-            } else {
-                holder.image.setImageDrawable(null)
-                thumbExecutor.execute {
-                    val bmp = loadThumbnailBitmap(item, size)
-                    if (bmp != null) {
-                        thumbCache.put(key, bmp)
-                        runOnUiThread {
-                            if (holder.image.tag == key) {
-                                holder.image.setImageBitmap(bmp)
-                            }
-                        }
-                    }
-                }
-            }
-
-            return holder.root
-        }
-    }
-}
