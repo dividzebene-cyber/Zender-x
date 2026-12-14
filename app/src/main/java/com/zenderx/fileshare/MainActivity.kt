@@ -39,6 +39,7 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.format.DateUtils
 import android.util.LruCache
 import android.util.Size
 import android.util.TypedValue
@@ -77,6 +78,8 @@ import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -86,6 +89,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -107,12 +111,52 @@ data class ShareItem(
     val packageName: String? = null
 )
 
+// የማስተላለፍ ሁኔታዎች
+const val ST_QUEUED = 0
+const val ST_ACTIVE = 1
+const val ST_DONE = 2
+const val ST_CANCELLED = 3
+const val ST_FAILED = 4
+
+// የመረጃ ፍሬም ምልክቶች (መላክ)
+const val FRAME_END = 0
+const val FRAME_CANCEL = -1
+
+// ከተቀባዩ ወደ ላኪ የሚሄዱ የመሰረዝ ትዕዛዞች
+const val CTRL_CANCEL_FILE = 1
+const val CTRL_CANCEL_ALL = 2
+
+// በዝርዝሩ ውስጥ የሚታይ አንድ ፋይል (ተልኳል/ተቀብሏል/በሂደት ላይ)
+class TransferEntry(
+    val id: Long,
+    val name: String,
+    val outgoing: Boolean,
+    item: ShareItem?,
+    total: Long
+) {
+    @Volatile var item: ShareItem? = item
+    @Volatile var totalBytes: Long = total
+    @Volatile var doneBytes: Long = 0L
+    @Volatile var status: Int = ST_QUEUED
+    @Volatile var cancelRequested: Boolean = false
+    @Volatile var cancelSignaled: Boolean = false
+    @Volatile var note: String = ""
+    var createdAt: Long = System.currentTimeMillis()
+}
+
+// አንድ ሙሉ የመላክ ወይም የመቀበል ቡድን
+class TransferBatch {
+    @Volatile var cancelAll: Boolean = false
+    @Volatile var cancelAllSignaled: Boolean = false
+}
+
 class MainActivity : AppCompatActivity() {
 
     private val ioExecutor = Executors.newCachedThreadPool()
     private val thumbExecutor = Executors.newFixedThreadPool(3)
     private val transferPort = 8988
     private val streamBufferSize = 256 * 1024
+    private val frameSize = 256 * 1024
     private val socketBufferSize = 1024 * 1024
     private val maxFilesPerBatch = 500
 
@@ -168,12 +212,39 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvBigProgressPercent: TextView
     private lateinit var tvBigFileName: TextView
     private lateinit var bigProgressBar: ProgressBar
+    private lateinit var btnCancelAll: Button
     private lateinit var btnSelectAllToggle: Button
     private lateinit var btnPickDocumentFiles: Button
 
     // ፎቶ/ቪዲዮ/አፕ በሳጥን ረድፍ ለማሳየት
     private lateinit var gridItems: GridView
     private lateinit var gridAdapter: MediaGridAdapter
+
+    // RECEIVED ትር፦ ንዑስ ትሮች እና የማስተላለፊያ ዝርዝር
+    private lateinit var subTabBar: LinearLayout
+    private lateinit var btnSubReceived: Button
+    private lateinit var btnSubSent: Button
+    private lateinit var transferAdapter: TransferAdapter
+    private lateinit var tabButtons: Map<String, Button>
+    private val transferRows = mutableListOf<TransferEntry>()
+    private val liveReceived = mutableListOf<TransferEntry>()
+    private val liveSent = mutableListOf<TransferEntry>()
+    private var persistedReceived: List<TransferEntry> = emptyList()
+    private val persistedSent = mutableListOf<TransferEntry>()
+
+    @Volatile
+    private var transferSubTab = "RECEIVED"
+    private val entryIdCounter = AtomicLong(1L)
+
+    @Volatile
+    private var activeSendBatch: TransferBatch? = null
+
+    @Volatile
+    private var activeReceiveBatch: TransferBatch? = null
+
+    private val historyPrefs by lazy {
+        getSharedPreferences("zenderx_history", Context.MODE_PRIVATE)
+    }
 
     private class GridHolder(
         val root: FrameLayout,
@@ -196,6 +267,25 @@ class MainActivity : AppCompatActivity() {
     ) {
         var item: ShareItem? = null
     }
+
+    private class TransferRowHolder(
+        val root: LinearLayout,
+        val check: TextView,
+        val title: TextView,
+        val sub: TextView,
+        val bar: ProgressBar,
+        val play: TextView,
+        val cancel: TextView
+    ) {
+        var entry: TransferEntry? = null
+    }
+
+    private class PendingFile(
+        val out: OutputStream,
+        val mediaUri: Uri?,
+        val file: File?,
+        val displayName: String
+    )
 
     // ድንክዬ ምስሎች ማስቀመጫ (ደግመው እንዳይጫኑ)
     private val thumbCache = object : LruCache<String, Bitmap>(
@@ -312,6 +402,8 @@ class MainActivity : AppCompatActivity() {
             bindViews()
             setupBigSpeedDashboardAndControls()
             setupGrid()
+            setupSubTabs()
+            loadSentHistory()
             setupAdapters()
             setupListeners()
             applyTabLayout("APP")
@@ -503,10 +595,25 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        btnCancelAll = Button(this).apply {
+            text = "✕ Cancel all"
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#B91C1C"))
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(40)
+            ).apply {
+                topMargin = dp(8)
+            }
+            setOnClickListener { cancelAllTransfers() }
+        }
+
         speedDashboardCard.addView(tvBigTransferDirection)
         speedDashboardCard.addView(metricsRow)
         speedDashboardCard.addView(tvBigFileName)
         speedDashboardCard.addView(bigProgressBar)
+        speedDashboardCard.addView(btnCancelAll)
 
         parentLayout.addView(speedDashboardCard, listIndex)
         parentLayout.addView(selectionBar, listIndex + 1)
@@ -550,6 +657,62 @@ class MainActivity : AppCompatActivity() {
         parentLayout.addView(gridItems, parentLayout.indexOfChild(lvItems) + 1, newLp)
     }
 
+    // ===== RECEIVED ንዑስ ትሮች (📥 RECEIVED / 📤 SENT) =====
+
+    private fun setupSubTabs() {
+        subTabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        btnSubReceived = Button(this).apply {
+            text = "📥 RECEIVED"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                marginEnd = dp(4)
+            }
+            setOnClickListener {
+                transferSubTab = "RECEIVED"
+                updateSubTabButtons()
+                rebuildTransferRows()
+            }
+        }
+        btnSubSent = Button(this).apply {
+            text = "📤 SENT"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                marginStart = dp(4)
+            }
+            setOnClickListener {
+                transferSubTab = "SENT"
+                updateSubTabButtons()
+                rebuildTransferRows()
+            }
+        }
+        subTabBar.addView(btnSubReceived)
+        subTabBar.addView(btnSubSent)
+
+        val parentLayout = lvItems.parent as? ViewGroup ?: return
+        parentLayout.addView(subTabBar, parentLayout.indexOfChild(lvItems))
+    }
+
+    private fun updateSubTabButtons() {
+        if (!::btnSubReceived.isInitialized) return
+        btnSubReceived.setBackgroundColor(
+            Color.parseColor(if (transferSubTab == "RECEIVED") "#10B981" else "#0A5936")
+        )
+        btnSubSent.setBackgroundColor(
+            Color.parseColor(if (transferSubTab == "SENT") "#10B981" else "#0A5936")
+        )
+    }
+
     private fun applyTabLayout(tab: String) {
         val useGrid = (tab == "APP" || tab == "VIDEO" || tab == "PHOTO") && gridItems.parent != null
         if (useGrid) {
@@ -560,11 +723,80 @@ class MainActivity : AppCompatActivity() {
             gridItems.visibility = View.GONE
             lvItems.visibility = View.VISIBLE
         }
+
+        if (tab == "RECEIVED") {
+            if (lvItems.adapter !== transferAdapter) lvItems.adapter = transferAdapter
+            subTabBar.visibility = View.VISIBLE
+        } else {
+            if (lvItems.adapter !== itemAdapter) lvItems.adapter = itemAdapter
+            subTabBar.visibility = View.GONE
+        }
+        updateSubTabButtons()
+    }
+
+    // ትር መምረጥ (በመንካት ወይም በራስ-ሰር)
+    private fun selectTab(tabName: String) {
+        currentTab = tabName
+        btnPickDocumentFiles.visibility = if (tabName == "FILES") View.VISIBLE else View.GONE
+        highlightActiveTab(tabButtons, tabName)
+        applyTabLayout(tabName)
+        filteredItems.clear()
+        refreshLists()
+        if (tabName == "RECEIVED") {
+            rebuildTransferRows()
+        }
+        if (hasMediaAccess(tabName)) {
+            loadItemsForTab(tabName)
+        } else {
+            ensureMediaPermission(tabName)
+        }
+    }
+
+    // ወደ RECEIVED ትር ሄዶ ንዑስ ትሩን (SENT ወይም RECEIVED) መምረጥ
+    private fun goToTransfers(sent: Boolean) {
+        transferSubTab = if (sent) "SENT" else "RECEIVED"
+        if (currentTab != "RECEIVED") {
+            selectTab("RECEIVED")
+        } else {
+            updateSubTabButtons()
+            rebuildTransferRows()
+        }
     }
 
     private fun refreshLists() {
         itemAdapter.notifyDataSetChanged()
         if (::gridAdapter.isInitialized) gridAdapter.notifyDataSetChanged()
+        if (::transferAdapter.isInitialized) transferAdapter.notifyDataSetChanged()
+    }
+
+    // የሂደት ቁጥሮች ብቻ ሲቀየሩ ዝርዝሩን ማደስ
+    private fun refreshTransferProgress() {
+        if (::transferAdapter.isInitialized) transferAdapter.notifyDataSetChanged()
+    }
+
+    // የሚታየውን የማስተላለፊያ ዝርዝር እንደገና መገንባት (አዲሱ ከላይ)
+    private fun rebuildTransferRows() {
+        val q = etSearch.text?.toString().orEmpty().trim().lowercase(Locale.US)
+        val source: List<TransferEntry> = if (transferSubTab == "SENT") {
+            liveSent + persistedSent
+        } else {
+            liveReceived + persistedReceived
+        }
+        transferRows.clear()
+        for (e in source) {
+            if (q.isEmpty() || e.name.lowercase(Locale.US).contains(q)) {
+                transferRows.add(e)
+            }
+        }
+        refreshTransferProgress()
+    }
+
+    private fun wrapDone(item: ShareItem): TransferEntry {
+        val e = TransferEntry(entryIdCounter.getAndIncrement(), item.title, false, item, item.sizeBytes)
+        e.doneBytes = item.sizeBytes
+        e.status = ST_DONE
+        e.createdAt = 0L
+        return e
     }
 
     private fun cellSizePx(): Int {
@@ -738,7 +970,6 @@ class MainActivity : AppCompatActivity() {
         val isVideo = item.mimeType.startsWith("video/") || isVideoItem(item)
         val uri = item.uri
 
-        // 1) የሥርዓቱ ድንክዬ (አንድሮይድ 10+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri != null && uri.scheme == "content") {
             try {
                 return contentResolver.loadThumbnail(uri, Size(sizePx, sizePx), null)
@@ -746,7 +977,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 2) ከይዘቱ በቀጥታ መሳል
         if (uri != null && uri.scheme == "content") {
             try {
                 val bmp = if (isVideo) videoFrameFromUri(uri) else decodeSampledFromUri(uri, sizePx)
@@ -755,7 +985,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 3) ከፋይል መንገድ
         val path = item.filePath
         if (path != null && File(path).exists()) {
             try {
@@ -840,6 +1069,8 @@ class MainActivity : AppCompatActivity() {
         gridAdapter = MediaGridAdapter(this, filteredItems)
         gridItems.adapter = gridAdapter
 
+        transferAdapter = TransferAdapter(this, transferRows)
+
         peerAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, mutableListOf())
         lvPeers.adapter = peerAdapter
     }
@@ -853,28 +1084,21 @@ class MainActivity : AppCompatActivity() {
             "MUSIC" to tabMusic,
             "FILES" to tabFiles
         )
+        tabButtons = tabMap
 
         tabMap.forEach { (tabName, button) ->
-            button.setOnClickListener {
-                currentTab = tabName
-                btnPickDocumentFiles.visibility = if (tabName == "FILES") View.VISIBLE else View.GONE
-                highlightActiveTab(tabMap, tabName)
-                applyTabLayout(tabName)
-                filteredItems.clear()
-                refreshLists()
-                if (hasMediaAccess(tabName)) {
-                    loadItemsForTab(tabName)
-                } else {
-                    ensureMediaPermission(tabName)
-                }
-            }
+            button.setOnClickListener { selectTab(tabName) }
         }
         highlightActiveTab(tabMap, "APP")
 
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                filterItems(s?.toString().orEmpty())
+                if (currentTab == "RECEIVED") {
+                    rebuildTransferRows()
+                } else {
+                    filterItems(s?.toString().orEmpty())
+                }
             }
             override fun afterTextChanged(s: Editable?) {}
         })
@@ -919,13 +1143,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         lvItems.setOnItemClickListener { _, _, position, _ ->
+            if (currentTab == "RECEIVED") {
+                onTransferRowClick(position)
+                return@setOnItemClickListener
+            }
             if (position !in filteredItems.indices) return@setOnItemClickListener
             toggleItemSelection(filteredItems[position])
         }
 
         lvItems.setOnItemLongClickListener { _, _, position, _ ->
-            if (position !in filteredItems.indices) return@setOnItemLongClickListener true
-            showItemActionDialog(filteredItems[position])
+            if (currentTab == "RECEIVED") {
+                onTransferRowLongClick(position)
+            } else if (position in filteredItems.indices) {
+                showItemActionDialog(filteredItems[position])
+            }
             true
         }
 
@@ -955,20 +1186,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun toggleSelectAllVisible() {
-        if (filteredItems.isEmpty()) return
-        val allVisibleSelected = filteredItems.all { item ->
-            selectedItems.containsKey(itemKey(item))
+    private fun visibleSelectableItems(): List<ShareItem> {
+        return if (currentTab == "RECEIVED") {
+            transferRows.filter { it.status == ST_DONE }.mapNotNull { it.item }
+        } else {
+            filteredItems
         }
-        if (allVisibleSelected) {
-            filteredItems.forEach { item ->
-                selectedItems.remove(itemKey(item))
-            }
+    }
+
+    private fun toggleSelectAllVisible() {
+        val visible = visibleSelectableItems()
+        if (visible.isEmpty()) return
+        val allSelected = visible.all { selectedItems.containsKey(itemKey(it)) }
+        if (allSelected) {
+            visible.forEach { selectedItems.remove(itemKey(it)) }
             btnSelectAllToggle.text = "Select All"
         } else {
-            filteredItems.forEach { item ->
-                selectedItems[itemKey(item)] = item
-            }
+            visible.forEach { selectedItems[itemKey(it)] = it }
             btnSelectAllToggle.text = "Clear All"
         }
         updateSendButton()
@@ -1036,8 +1270,7 @@ class MainActivity : AppCompatActivity() {
             }
             .show()
     }
-
-    private fun viewPhotoInApp(item: ShareItem) {
+        private fun viewPhotoInApp(item: ShareItem) {
         val uri = resolvePlayableUri(item) ?: return
         ioExecutor.execute {
             val bitmap: Bitmap? = try {
@@ -1429,6 +1662,14 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 // ተጠቃሚው ወደ ሌላ ትር ከተሸጋገረ የድሮውን ውጤት አታሳይ
                 if (tab != currentTab) return@runOnUiThread
+
+                if (tab == "RECEIVED") {
+                    // ከDownloads/ZenderX ብቻ የተነበቡ (ከአፑ መዝጋት በኋላም ይቀራሉ)
+                    persistedReceived = loaded.map { wrapDone(it) }
+                    rebuildTransferRows()
+                    return@runOnUiThread
+                }
+
                 allTabItems.clear()
                 allTabItems.addAll(loaded)
                 btnSelectAllToggle.text = "Select All"
@@ -1543,6 +1784,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // በZenderX የተቀበልናቸው ብቻ (Downloads/ZenderX)
     private fun loadReceivedItems(out: MutableList<ShareItem>) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val projection = arrayOf(
@@ -1826,6 +2068,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
     }
+        // ===== መቀበል =====
 
     private fun startReceiveServerIfNeeded() {
         if (!serverRunning.compareAndSet(false, true)) return
@@ -1887,56 +2130,7 @@ class MainActivity : AppCompatActivity() {
 
                             beginTransferBoost()
                             try {
-                                val batchStart = System.nanoTime()
-                                var batchBytes = 0L
-
-                                runOnUiThread {
-                                    showBigSpeedDashboard(
-                                        direction = "RECEIVING $fileCount FILE(S)",
-                                        fileName = "Incoming transfer from $remoteIp...",
-                                        speedMb = 0.0,
-                                        percent = 0
-                                    )
-                                }
-
-                                for (i in 0 until fileCount) {
-                                    val rawName = input.readUTF()
-                                    val fileSize = input.readLong()
-                                    if (fileSize < 0L) {
-                                        throw IOException("Invalid negative file size for $rawName")
-                                    }
-                                    val safeName = sanitizeIncomingFileName(rawName)
-                                    val savedLabel = saveIncomingFileStreamOnce(
-                                        fileName = safeName,
-                                        fileSize = fileSize,
-                                        input = input,
-                                        itemIndex = i,
-                                        totalItems = fileCount
-                                    )
-                                    receivedCount.incrementAndGet()
-                                    totalTransferredBytes.addAndGet(fileSize)
-                                    batchBytes += fileSize
-
-                                    runOnUiThread {
-                                        updateStatus("Received (${i + 1}/$fileCount): $savedLabel")
-                                        updateStorageInfo()
-                                        if (currentTab == "RECEIVED") {
-                                            loadItemsForTab("RECEIVED")
-                                        }
-                                    }
-                                }
-
-                                val secs = ((System.nanoTime() - batchStart) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                val avgMb = (batchBytes.toDouble() / (1024.0 * 1024.0)) / secs
-
-                                runOnUiThread {
-                                    tvBigTransferDirection.text =
-                                        String.format(Locale.US, "RECEIVED COMPLETE ✓  (avg %.1f MB/s)", avgMb)
-                                    tvBigProgressPercent.text = "100%"
-                                    bigProgressBar.progress = 100
-                                    scheduleDashboardHide()
-                                    showInterstitialIfReady()
-                                }
+                                receiveBatch(input, output, fileCount, remoteIp)
                             } finally {
                                 endTransferBoost()
                             }
@@ -1950,6 +2144,7 @@ class MainActivity : AppCompatActivity() {
                                 "Incomplete transfer discarded: ${clientEx.message}",
                                 Toast.LENGTH_SHORT
                             ).show()
+                            rebuildTransferRows()
                         }
                     }
                 }
@@ -1965,6 +2160,263 @@ class MainActivity : AppCompatActivity() {
                 }
                 activeServerSocket = null
             }
+        }
+    }
+
+    // አንድ ሙሉ የመቀበል ቡድን (ብዙ ፋይሎች)
+    private fun receiveBatch(
+        input: DataInputStream,
+        output: DataOutputStream,
+        fileCount: Int,
+        remoteIp: String
+    ) {
+        val batch = TransferBatch()
+        activeReceiveBatch = batch
+        val batchStart = System.nanoTime()
+        var batchBytes = 0L
+        var doneCount = 0
+        var currentEntry: TransferEntry? = null
+
+        try {
+            runOnUiThread {
+                goToTransfers(sent = false)
+                showBigSpeedDashboard(
+                    direction = "RECEIVING $fileCount FILE(S)",
+                    fileName = "Incoming transfer from $remoteIp...",
+                    speedMb = 0.0,
+                    percent = 0
+                )
+            }
+
+            for (i in 0 until fileCount) {
+                val rawName = input.readUTF()
+                val fileSize = input.readLong()
+                if (fileSize < 0L) {
+                    throw IOException("Invalid file size for $rawName")
+                }
+                val entry = TransferEntry(
+                    entryIdCounter.getAndIncrement(),
+                    sanitizeIncomingFileName(rawName),
+                    false,
+                    null,
+                    fileSize
+                )
+                entry.status = ST_ACTIVE
+                currentEntry = entry
+                runOnUiThread {
+                    liveReceived.add(0, entry)
+                    rebuildTransferRows()
+                }
+
+                val got = receiveOneFile(input, output, entry, i, fileCount, batch)
+                if (entry.status == ST_DONE) {
+                    doneCount++
+                    batchBytes += got
+                }
+            }
+        } catch (ex: Exception) {
+            currentEntry?.let {
+                if (it.status == ST_ACTIVE) {
+                    it.status = ST_FAILED
+                    it.note = ex.message ?: "connection error"
+                }
+            }
+            throw ex
+        } finally {
+            activeReceiveBatch = null
+        }
+
+        val secs = ((System.nanoTime() - batchStart) / 1_000_000_000.0).coerceAtLeast(0.05)
+        val avgMb = (batchBytes.toDouble() / (1024.0 * 1024.0)) / secs
+        val completed = doneCount
+
+        runOnUiThread {
+            if (completed > 0) {
+                tvBigTransferDirection.text =
+                    String.format(Locale.US, "RECEIVED COMPLETE ✓  (avg %.1f MB/s)", avgMb)
+                tvBigProgressPercent.text = "100%"
+                bigProgressBar.progress = 100
+                scheduleDashboardHide()
+                showInterstitialIfReady()
+            } else {
+                speedDashboardCard.visibility = View.GONE
+                updateStatus("Receive cancelled")
+            }
+            updateStorageInfo()
+            if (currentTab == "RECEIVED") {
+                loadItemsForTab("RECEIVED")
+            }
+            rebuildTransferRows()
+        }
+    }
+
+    // አንድ ፋይል በፍሬሞች መቀበል፤ ማቋረጥ ከተጠየቀ ያልተሟላው ፋይል ይሰረዛል
+    private fun receiveOneFile(
+        input: DataInputStream,
+        output: DataOutputStream,
+        entry: TransferEntry,
+        index: Int,
+        totalFiles: Int,
+        batch: TransferBatch
+    ): Long {
+        var discard = entry.cancelRequested || batch.cancelAll
+        var pending: PendingFile? = if (discard) null else openPendingFile(entry.name, guessMimeType(entry.name))
+        val buffer = ByteArray(frameSize)
+        var received = 0L
+        var finished = false
+        val startTime = System.nanoTime()
+        var lastUi = startTime
+
+        try {
+            while (true) {
+                if (!discard && (entry.cancelRequested || batch.cancelAll)) {
+                    discard = true
+                }
+                if (discard) {
+                    // ለላኪው ማቋረጡን አሳውቅ (አንድ ጊዜ)
+                    if (batch.cancelAll) {
+                        if (!batch.cancelAllSignaled) {
+                            batch.cancelAllSignaled = true
+                            output.writeInt(CTRL_CANCEL_ALL)
+                            output.flush()
+                        }
+                    } else if (!entry.cancelSignaled) {
+                        entry.cancelSignaled = true
+                        output.writeInt(CTRL_CANCEL_FILE)
+                        output.writeInt(index)
+                        output.flush()
+                    }
+                    pending?.let { discardPendingFile(it) }
+                    pending = null
+                }
+
+                val n = input.readInt()
+                if (n == FRAME_END) {
+                    finished = true
+                    break
+                }
+                if (n == FRAME_CANCEL) {
+                    break
+                }
+                if (n < 0 || n > frameSize) {
+                    throw IOException("Corrupt data frame ($n)")
+                }
+                input.readFully(buffer, 0, n)
+                received += n.toLong()
+                entry.doneBytes = received
+                pending?.let { it.out.write(buffer, 0, n) }
+
+                val now = System.nanoTime()
+                if (now - lastUi >= 200_000_000L) {
+                    lastUi = now
+                    val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
+                    val speedMb = (received.toDouble() / (1024.0 * 1024.0)) / elapsedSec
+                    val frac = if (entry.totalBytes > 0L) received.toDouble() / entry.totalBytes.toDouble() else 1.0
+                    val pct = (((index.toDouble() + frac) * 100.0) / totalFiles.coerceAtLeast(1).toDouble())
+                        .toInt().coerceIn(0, 100)
+                    runOnUiThread {
+                        showBigSpeedDashboard(
+                            direction = "RECEIVING (${index + 1}/$totalFiles)",
+                            fileName = entry.name,
+                            speedMb = speedMb,
+                            percent = pct
+                        )
+                        refreshTransferProgress()
+                    }
+                }
+            }
+        } catch (ex: Exception) {
+            pending?.let { discardPendingFile(it) }
+            throw ex
+        }
+
+        val p = pending
+        if (finished && !discard) {
+            if (p == null || received != entry.totalBytes) {
+                p?.let { discardPendingFile(it) }
+                throw IOException("Incomplete file: ${entry.name} ($received / ${entry.totalBytes} bytes)")
+            }
+            finishPendingFile(p)
+            entry.status = ST_DONE
+            receivedCount.incrementAndGet()
+            totalTransferredBytes.addAndGet(received)
+            runOnUiThread {
+                liveReceived.remove(entry)
+                rebuildTransferRows()
+                if (currentTab == "RECEIVED") {
+                    loadItemsForTab("RECEIVED")
+                }
+            }
+            return received
+        }
+
+        // ተቋርጧል፦ ያልተሟላውን ፋይል ሰርዝ
+        p?.let { discardPendingFile(it) }
+        entry.status = ST_CANCELLED
+        runOnUiThread { rebuildTransferRows() }
+        return 0L
+    }
+
+    private fun openPendingFile(fileName: String, mime: String): PendingFile {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val unique = resolveUniqueMediaStoreName(fileName)
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, unique)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ZenderX")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("Failed to create MediaStore entry for $unique")
+            val stream = contentResolver.openOutputStream(uri)
+            if (stream == null) {
+                try {
+                    contentResolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw IOException("Cannot open output stream for $unique")
+            }
+            return PendingFile(BufferedOutputStream(stream, streamBufferSize), uri, null, unique)
+        } else {
+            val outDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "ZenderX"
+            )
+            if (!outDir.exists()) outDir.mkdirs()
+            val outFile = resolveUniqueLocalFile(outDir, fileName)
+            return PendingFile(
+                BufferedOutputStream(FileOutputStream(outFile), streamBufferSize),
+                null,
+                outFile,
+                outFile.name
+            )
+        }
+    }
+
+    private fun finishPendingFile(p: PendingFile) {
+        p.out.flush()
+        p.out.close()
+        val uri = p.mediaUri
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri != null) {
+            val done = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, done, null, null)
+        }
+    }
+
+    private fun discardPendingFile(p: PendingFile) {
+        try {
+            p.out.close()
+        } catch (_: Exception) {
+        }
+        try {
+            p.mediaUri?.let { contentResolver.delete(it, null, null) }
+        } catch (_: Exception) {
+        }
+        try {
+            p.file?.delete()
+        } catch (_: Exception) {
         }
     }
 
@@ -1996,7 +2448,6 @@ class MainActivity : AppCompatActivity() {
 
         val answered = latch.await(25, TimeUnit.SECONDS)
         if (!answered) {
-            // ጊዜው ካለፈ ሳጥኑን ዝጋ
             runOnUiThread {
                 try {
                     dialogRef?.dismiss()
@@ -2005,135 +2456,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return approved.get()
-    }
-
-    private fun saveIncomingFileStreamOnce(
-        fileName: String,
-        fileSize: Long,
-        input: DataInputStream,
-        itemIndex: Int,
-        totalItems: Int
-    ): String {
-        val mime = guessMimeType(fileName)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val uniqueName = resolveUniqueMediaStoreName(fileName)
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
-                put(MediaStore.Downloads.MIME_TYPE, mime)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ZenderX")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("Failed to create MediaStore entry for $uniqueName")
-
-            try {
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    BufferedOutputStream(out, streamBufferSize).use { bos ->
-                        streamExactBytesWithProgress(
-                            input = input,
-                            bos = bos,
-                            fileSize = fileSize,
-                            displayName = uniqueName,
-                            itemIndex = itemIndex,
-                            totalItems = totalItems
-                        )
-                        bos.flush()
-                    }
-                } ?: throw IOException("Cannot open output stream for $uniqueName")
-
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-                contentResolver.update(uri, doneValues, null, null)
-                return uniqueName
-            } catch (ex: Exception) {
-                try {
-                    contentResolver.delete(uri, null, null)
-                } catch (_: Exception) {
-                }
-                throw ex
-            }
-        } else {
-            val outDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "ZenderX"
-            )
-            if (!outDir.exists()) outDir.mkdirs()
-            val outFile = resolveUniqueLocalFile(outDir, fileName)
-
-            try {
-                FileOutputStream(outFile).use { fos ->
-                    BufferedOutputStream(fos, streamBufferSize).use { bos ->
-                        streamExactBytesWithProgress(
-                            input = input,
-                            bos = bos,
-                            fileSize = fileSize,
-                            displayName = outFile.name,
-                            itemIndex = itemIndex,
-                            totalItems = totalItems
-                        )
-                        bos.flush()
-                    }
-                }
-                return outFile.name
-            } catch (ex: Exception) {
-                if (outFile.exists()) {
-                    outFile.delete()
-                }
-                throw ex
-            }
-        }
-    }
-
-    private fun streamExactBytesWithProgress(
-        input: DataInputStream,
-        bos: BufferedOutputStream,
-        fileSize: Long,
-        displayName: String,
-        itemIndex: Int,
-        totalItems: Int
-    ) {
-        var remaining = fileSize
-        var receivedForItem = 0L
-        val buffer = ByteArray(streamBufferSize)
-        val startTime = System.nanoTime()
-        var lastUiUpdate = startTime
-        val safeTotalItems = totalItems.coerceAtLeast(1).toDouble()
-
-        while (remaining > 0L) {
-            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-            val read = input.read(buffer, 0, toRead)
-            if (read == -1) {
-                break
-            }
-            bos.write(buffer, 0, read)
-            remaining -= read.toLong()
-            receivedForItem += read.toLong()
-
-            val now = System.nanoTime()
-            if (now - lastUiUpdate >= 200_000_000L) {
-                lastUiUpdate = now
-                val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
-                val speedMb = (receivedForItem.toDouble() / (1024.0 * 1024.0)) / elapsedSec
-                val itemFraction = if (fileSize > 0L) receivedForItem.toDouble() / fileSize.toDouble() else 1.0
-                val rawPct = ((itemIndex.toDouble() + itemFraction) * 100.0) / safeTotalItems
-                val overallPct = rawPct.toInt().coerceIn(0, 100)
-
-                runOnUiThread {
-                    showBigSpeedDashboard(
-                        direction = "RECEIVING (${itemIndex + 1}/$totalItems)",
-                        fileName = displayName,
-                        speedMb = speedMb,
-                        percent = overallPct
-                    )
-                }
-            }
-        }
-
-        if (remaining > 0L) {
-            throw IOException("Connection dropped early ($remaining bytes missing for $displayName)")
-        }
     }
 
     private fun resolveUniqueLocalFile(dir: File, desiredName: String): File {
@@ -2182,12 +2504,15 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    // ===== መላክ =====
+
     private fun sendSelectedFilesToPeer(hostIp: String) {
         val selectedList = selectedItems.values.toList()
         if (selectedList.isEmpty()) return
 
         ioExecutor.execute {
             beginTransferBoost()
+            var entries: List<TransferEntry> = emptyList()
             try {
                 // መጠናቸው የታወቀ (ከ0 በላይ) ፋይሎች ብቻ ይላካሉ
                 val sizes = HashMap<String, Long>()
@@ -2209,18 +2534,33 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                entries = toSend.map { item ->
+                    TransferEntry(
+                        entryIdCounter.getAndIncrement(),
+                        sanitizeTransferFileName(item),
+                        true,
+                        item,
+                        sizes[itemKey(item)] ?: 0L
+                    )
+                }
+                val created = entries
+
                 runOnUiThread {
+                    liveSent.addAll(0, created)
+                    goToTransfers(sent = true)
                     progressBar.visibility = View.VISIBLE
                     progressBar.progress = 0
                     showBigSpeedDashboard(
                         direction = "WAITING FOR APPROVAL",
-                        fileName = "Asking $hostIp to accept ${toSend.size} file(s)...",
+                        fileName = "Asking $hostIp to accept ${created.size} file(s)...",
                         speedMb = 0.0,
                         percent = 0
                     )
-                    updateStatus("Waiting for $hostIp to accept ${toSend.size} item(s)...")
+                    updateStatus("Waiting for $hostIp to accept ${created.size} item(s)...")
                 }
 
+                val batch = TransferBatch()
+                activeSendBatch = batch
                 var avgMbResult = 0.0
 
                 Socket().use { socket ->
@@ -2232,75 +2572,121 @@ class MainActivity : AppCompatActivity() {
                     val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), streamBufferSize))
                     val inAck = DataInputStream(BufferedInputStream(socket.getInputStream()))
 
-                    out.writeInt(toSend.size)
+                    out.writeInt(created.size)
                     out.flush()
 
                     val accepted = inAck.readBoolean()
                     if (!accepted) {
+                        created.forEach {
+                            it.status = ST_FAILED
+                            it.note = "Declined by receiver"
+                        }
                         runOnUiThread {
                             progressBar.visibility = View.GONE
                             speedDashboardCard.visibility = View.GONE
                             updateStatus("Receiver declined the transfer")
                             Toast.makeText(this, "Transfer declined by receiver", Toast.LENGTH_SHORT).show()
+                            rebuildTransferRows()
                         }
                         return@execute
                     }
 
-                    val buffer = ByteArray(streamBufferSize)
-                    val safeTotalCount = toSend.size.coerceAtLeast(1).toDouble()
+                    // ከተቀባዩ የሚመጡ የመሰረዝ ትዕዛዞችን የሚያዳምጥ ክር
+                    socket.soTimeout = 0
+                    val control = Thread {
+                        try {
+                            while (true) {
+                                when (inAck.readInt()) {
+                                    CTRL_CANCEL_FILE -> {
+                                        val idx = inAck.readInt()
+                                        created.getOrNull(idx)?.cancelRequested = true
+                                    }
+                                    CTRL_CANCEL_ALL -> batch.cancelAll = true
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                    control.isDaemon = true
+                    control.start()
+
+                    val buffer = ByteArray(frameSize)
+                    val safeCount = created.size.coerceAtLeast(1).toDouble()
                     val batchStart = System.nanoTime()
                     var batchBytes = 0L
 
-                    toSend.forEachIndexed { idx, item ->
-                        val cleanName = sanitizeTransferFileName(item)
-                        val totalBytes = sizes[itemKey(item)] ?: 0L
-                        val rawStream = openItemStream(item)
+                    created.forEachIndexed { idx, entry ->
+                        val item = entry.item ?: throw IllegalStateException("No source for ${entry.name}")
+                        val total = entry.totalBytes
 
-                        out.writeUTF(cleanName)
-                        out.writeLong(totalBytes)
+                        out.writeUTF(entry.name)
+                        out.writeLong(total)
 
-                        var sentForItem = 0L
+                        if (batch.cancelAll || entry.cancelRequested) {
+                            out.writeInt(FRAME_CANCEL)
+                            out.flush()
+                            entry.status = ST_CANCELLED
+                            return@forEachIndexed
+                        }
+
+                        entry.status = ST_ACTIVE
+                        var sent = 0L
+                        var cancelled = false
                         val startTime = System.nanoTime()
-                        var lastUiUpdate = startTime
+                        var lastUi = startTime
 
-                        rawStream.use { stream ->
-                            // ከተነገረው መጠን በላይ አያነብም
-                            while (sentForItem < totalBytes) {
-                                val toRead = minOf(buffer.size.toLong(), totalBytes - sentForItem).toInt()
+                        openItemStream(item).use { stream ->
+                            while (sent < total) {
+                                if (batch.cancelAll || entry.cancelRequested) {
+                                    cancelled = true
+                                    break
+                                }
+                                val toRead = minOf(buffer.size.toLong(), total - sent).toInt()
                                 val read = stream.read(buffer, 0, toRead)
                                 if (read == -1) break
+                                out.writeInt(read)
                                 out.write(buffer, 0, read)
-                                sentForItem += read.toLong()
+                                sent += read.toLong()
+                                entry.doneBytes = sent
                                 batchBytes += read.toLong()
 
                                 val now = System.nanoTime()
-                                if (now - lastUiUpdate >= 200_000_000L) {
-                                    lastUiUpdate = now
+                                if (now - lastUi >= 200_000_000L) {
+                                    lastUi = now
                                     val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                    val speedMb = (sentForItem.toDouble() / (1024.0 * 1024.0)) / elapsedSec
-                                    val itemFraction = sentForItem.toDouble() / totalBytes.toDouble()
-                                    val rawPct = ((idx.toDouble() + itemFraction) * 100.0) / safeTotalCount
-                                    val overallPct = rawPct.toInt().coerceIn(0, 100)
-
+                                    val speedMb = (sent.toDouble() / (1024.0 * 1024.0)) / elapsedSec
+                                    val frac = sent.toDouble() / total.toDouble()
+                                    val pct = (((idx.toDouble() + frac) * 100.0) / safeCount).toInt().coerceIn(0, 100)
                                     runOnUiThread {
-                                        progressBar.progress = overallPct
+                                        progressBar.progress = pct
                                         showBigSpeedDashboard(
-                                            direction = "SENDING (${idx + 1}/${toSend.size})",
-                                            fileName = cleanName,
+                                            direction = "SENDING (${idx + 1}/${created.size})",
+                                            fileName = entry.name,
                                             speedMb = speedMb,
-                                            percent = overallPct
+                                            percent = pct
                                         )
+                                        refreshTransferProgress()
                                     }
                                 }
                             }
                         }
 
-                        if (sentForItem < totalBytes) {
-                            throw IOException("Could not read the whole file: $cleanName")
+                        if (cancelled) {
+                            out.writeInt(FRAME_CANCEL)
+                            out.flush()
+                            entry.status = ST_CANCELLED
+                        } else {
+                            if (sent < total) {
+                                throw IOException("Could not read the whole file: ${entry.name}")
+                            }
+                            out.writeInt(FRAME_END)
+                            out.flush()
+                            entry.status = ST_DONE
+                            entry.createdAt = System.currentTimeMillis()
+                            sentCount.incrementAndGet()
+                            totalTransferredBytes.addAndGet(sent)
+                            runOnUiThread { finishSentEntry(entry) }
                         }
-                        out.flush()
-                        sentCount.incrementAndGet()
-                        totalTransferredBytes.addAndGet(sentForItem)
                     }
 
                     out.flush()
@@ -2308,31 +2694,357 @@ class MainActivity : AppCompatActivity() {
                     avgMbResult = (batchBytes.toDouble() / (1024.0 * 1024.0)) / secs
                 }
 
+                val doneCount = created.count { it.status == ST_DONE }
                 runOnUiThread {
                     selectedItems.clear()
                     updateSendButton()
                     btnSelectAllToggle.text = "Select All"
                     refreshLists()
                     progressBar.visibility = View.GONE
-                    tvBigTransferDirection.text =
-                        String.format(Locale.US, "SENT COMPLETE ✓  (avg %.1f MB/s)", avgMbResult)
-                    tvBigProgressPercent.text = "100%"
-                    bigProgressBar.progress = 100
-                    updateStatus("All ${toSend.size} item(s) sent! (${formatSize(totalTransferredBytes.get())} total)")
-                    scheduleDashboardHide()
-                    showInterstitialIfReady()
+                    if (doneCount > 0) {
+                        tvBigTransferDirection.text =
+                            String.format(Locale.US, "SENT COMPLETE ✓  (avg %.1f MB/s)", avgMbResult)
+                        tvBigProgressPercent.text = "100%"
+                        bigProgressBar.progress = 100
+                        updateStatus("Sent $doneCount of ${created.size} item(s) (${formatSize(totalTransferredBytes.get())} total)")
+                        scheduleDashboardHide()
+                        showInterstitialIfReady()
+                    } else {
+                        speedDashboardCard.visibility = View.GONE
+                        updateStatus("Transfer cancelled")
+                    }
+                    rebuildTransferRows()
                 }
             } catch (ex: Exception) {
+                entries.forEach {
+                    if (it.status == ST_ACTIVE || it.status == ST_QUEUED) {
+                        it.status = ST_FAILED
+                        it.note = ex.message ?: "connection error"
+                    }
+                }
                 runOnUiThread {
                     progressBar.visibility = View.GONE
                     speedDashboardCard.visibility = View.GONE
                     updateStatus("Send failed: ${ex.message}")
+                    rebuildTransferRows()
                 }
             } finally {
+                activeSendBatch = null
                 endTransferBoost()
             }
         }
     }
+
+    // ሙሉ በሙሉ የተላከ ፋይል ወደ SENT ታሪክ ይሄዳል
+    private fun finishSentEntry(entry: TransferEntry) {
+        liveSent.remove(entry)
+        persistedSent.add(0, entry)
+        while (persistedSent.size > 200) {
+            persistedSent.removeAt(persistedSent.size - 1)
+        }
+        saveSentHistory()
+        rebuildTransferRows()
+    }
+
+    private fun saveSentHistory() {
+        try {
+            val arr = JSONArray()
+            for (e in persistedSent) {
+                val src = e.item ?: continue
+                val o = JSONObject()
+                o.put("name", e.name)
+                o.put("size", e.totalBytes)
+                o.put("mime", src.mimeType)
+                o.put("uri", src.uri?.toString() ?: "")
+                o.put("path", src.filePath ?: "")
+                o.put("app", src.isApp)
+                o.put("pkg", src.packageName ?: "")
+                o.put("time", e.createdAt)
+                arr.put(o)
+            }
+            historyPrefs.edit().putString("sent", arr.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun loadSentHistory() {
+        try {
+            val raw = historyPrefs.getString("sent", null) ?: return
+            val arr = JSONArray(raw)
+            val list = mutableListOf<TransferEntry>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val name = o.optString("name")
+                val size = o.optLong("size")
+                val uriStr = o.optString("uri")
+                val path = o.optString("path")
+                val src = ShareItem(
+                    title = name,
+                    sizeBytes = size,
+                    mimeType = o.optString("mime", "application/octet-stream"),
+                    uri = if (uriStr.isNotEmpty()) Uri.parse(uriStr) else null,
+                    filePath = if (path.isNotEmpty()) path else null,
+                    isApp = o.optBoolean("app", false),
+                    packageName = o.optString("pkg").ifEmpty { null }
+                )
+                val e = TransferEntry(entryIdCounter.getAndIncrement(), name, true, src, size)
+                e.doneBytes = size
+                e.status = ST_DONE
+                e.createdAt = o.optLong("time", 0L)
+                list.add(e)
+            }
+            persistedSent.clear()
+            persistedSent.addAll(list)
+        } catch (_: Exception) {
+        }
+    }
+
+    // ሁሉንም በሂደት ላይ ያሉ ማስተላለፎች ማቋረጥ
+    private fun cancelAllTransfers() {
+        activeSendBatch?.cancelAll = true
+        activeReceiveBatch?.cancelAll = true
+        for (e in liveSent + liveReceived) {
+            if (e.status == ST_QUEUED) e.status = ST_CANCELLED
+        }
+        refreshTransferProgress()
+        updateStatus("Cancelling...")
+    }
+
+    // አንድ ፋይል ማቋረጥ
+    private fun cancelEntry(e: TransferEntry) {
+        if (e.status == ST_ACTIVE || e.status == ST_QUEUED) {
+            e.cancelRequested = true
+            if (e.status == ST_QUEUED) e.status = ST_CANCELLED
+            refreshTransferProgress()
+        }
+    }
+
+    private fun removeTransferEntry(e: TransferEntry) {
+        liveSent.remove(e)
+        liveReceived.remove(e)
+        rebuildTransferRows()
+    }
+
+    // ===== RECEIVED/SENT ረድፎች፦ መንካትና መጫን =====
+
+    private fun onTransferRowClick(position: Int) {
+        if (position !in transferRows.indices) return
+        val e = transferRows[position]
+        when (e.status) {
+            ST_DONE -> {
+                val src = e.item ?: return
+                openTransferItem(src, e.outgoing)
+            }
+            ST_CANCELLED, ST_FAILED -> removeTransferEntry(e)
+            else -> Toast.makeText(this, "In progress — use ✕ to cancel", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun onTransferRowLongClick(position: Int) {
+        if (position !in transferRows.indices) return
+        val e = transferRows[position]
+        if (e.status != ST_DONE) return
+        val src = e.item ?: return
+        if (e.outgoing) {
+            showSentItemDialog(src)
+        } else {
+            showItemActionDialog(src)
+        }
+    }
+
+    // የተቀበለውን/የተላከውን ፋይል አይነት አይቶ በቀጥታ መክፈት
+    private fun openTransferItem(item: ShareItem, outgoing: Boolean) {
+        val lower = item.title.lowercase(Locale.US)
+        when {
+            item.isApp || lower.endsWith(".apk") -> {
+                if (outgoing) {
+                    Toast.makeText(this, "App already sent: ${item.title}", Toast.LENGTH_SHORT).show()
+                } else {
+                    installApkItem(item)
+                }
+            }
+            isVideoItem(item) -> playVideoInApp(item)
+            isAudioItem(item) -> playAudioInApp(item)
+            item.mimeType.startsWith("image/") -> viewPhotoInApp(item)
+            else -> openItemExternal(item)
+        }
+    }
+
+    // SENT ፋይል ሲጫን፦ ዋናውን ፋይል የሚሰርዝ ምርጫ የለም (ደህንነት)
+    private fun showSentItemDialog(item: ShareItem) {
+        val isSelected = selectedItems.containsKey(itemKey(item))
+        val selectLabel = if (isSelected) "Deselect" else "Select for Send"
+        val actions = arrayOf(selectLabel, "Open")
+        AlertDialog.Builder(this)
+            .setTitle(item.title)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> toggleItemSelection(item)
+                    1 -> openTransferItem(item, true)
+                }
+            }
+            .show()
+    }
+
+    private fun createTransferRow(): TransferRowHolder {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = AbsListView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val check = TextView(this).apply {
+            textSize = 20f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val title = TextView(this).apply {
+            textSize = 14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val sub = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(6)
+            ).apply {
+                topMargin = dp(6)
+            }
+            visibility = View.GONE
+        }
+        textCol.addView(title)
+        textCol.addView(sub)
+        textCol.addView(bar)
+
+        val play = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                marginStart = dp(8)
+            }
+            gravity = Gravity.CENTER
+            text = "▶"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            background = circleDrawable("#117A4A", "#10B981")
+            visibility = View.GONE
+        }
+        val cancel = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                marginStart = dp(8)
+            }
+            gravity = Gravity.CENTER
+            text = "✕"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            background = circleDrawable("#B91C1C", "#FCA5A5")
+            visibility = View.GONE
+        }
+
+        root.addView(check)
+        root.addView(textCol)
+        root.addView(play)
+        root.addView(cancel)
+
+        val holder = TransferRowHolder(root, check, title, sub, bar, play, cancel)
+        check.setOnClickListener {
+            val e = holder.entry
+            if (e != null && e.status == ST_DONE) {
+                e.item?.let { toggleItemSelection(it) }
+            }
+        }
+        play.setOnClickListener {
+            holder.entry?.item?.let { playItemInApp(it) }
+        }
+        cancel.setOnClickListener {
+            holder.entry?.let { cancelEntry(it) }
+        }
+        root.tag = holder
+        return holder
+    }
+
+    private fun bindTransferRow(h: TransferRowHolder, e: TransferEntry) {
+        val src = e.item
+        val selected = e.status == ST_DONE && src != null && selectedItems.containsKey(itemKey(src))
+        val gray = Color.parseColor("#94A3B8")
+        val green = Color.parseColor("#34D399")
+        val red = Color.parseColor("#F87171")
+
+        h.root.setBackgroundColor(Color.parseColor(if (selected) "#0F2E24" else "#121619"))
+        h.title.text = e.name
+        h.title.setTextColor(Color.parseColor(if (selected) "#34D399" else "#F8FAFC"))
+        h.bar.visibility = View.GONE
+        h.cancel.visibility = View.GONE
+        h.play.visibility = View.GONE
+
+        when (e.status) {
+            ST_QUEUED -> {
+                h.check.text = "…"
+                h.check.setTextColor(gray)
+                h.sub.text = "Waiting • ${formatSize(e.totalBytes)}"
+                h.sub.setTextColor(gray)
+                h.cancel.visibility = View.VISIBLE
+            }
+            ST_ACTIVE -> {
+                val total = e.totalBytes
+                val done = e.doneBytes
+                val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
+                h.check.text = if (e.outgoing) "↑" else "↓"
+                h.check.setTextColor(green)
+                h.sub.text = if (e.cancelRequested) {
+                    "Cancelling…"
+                } else {
+                    "${formatSize(done)} / ${formatSize(total)} • $pct%"
+                }
+                h.sub.setTextColor(green)
+                h.bar.progress = pct
+                h.bar.visibility = View.VISIBLE
+                h.cancel.visibility = View.VISIBLE
+            }
+            ST_DONE -> {
+                h.check.text = if (selected) "☑" else "☐"
+                h.check.setTextColor(if (selected) green else gray)
+                val whenText = if (e.createdAt > 0L) {
+                    " • " + DateUtils.getRelativeTimeSpanString(
+                        e.createdAt,
+                        System.currentTimeMillis(),
+                        DateUtils.MINUTE_IN_MILLIS
+                    )
+                } else {
+                    ""
+                }
+                h.sub.text = "${formatSize(e.totalBytes)}$whenText"
+                h.sub.setTextColor(gray)
+                if (src != null && (isVideoItem(src) || isAudioItem(src))) {
+                    h.play.visibility = View.VISIBLE
+                }
+            }
+            ST_CANCELLED -> {
+                h.check.text = "✕"
+                h.check.setTextColor(red)
+                h.sub.text = "✕ Cancelled • tap to remove"
+                h.sub.setTextColor(red)
+            }
+            else -> {
+                h.check.text = "!"
+                h.check.setTextColor(red)
+                h.sub.text = "⚠ Failed: ${e.note} • tap to remove"
+                h.sub.setTextColor(red)
+            }
+        }
+    }
+
+    // ===== የፋይል መጠንና ምንጭ =====
 
     private fun scheduleDashboardHide() {
         hideDashboardRunnable?.let { speedDashboardCard.removeCallbacks(it) }
@@ -2370,7 +3082,7 @@ class MainActivity : AppCompatActivity() {
         val uri = item.uri ?: return 0L
         return try {
             contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
-                    } catch (_: Exception) {
+        } catch (_: Exception) {
             0L
         }
     }
@@ -2537,7 +3249,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-        // ===== ማስታወቂያ =====
+
+    // ===== ማስታወቂያ =====
 
     private fun loadInterstitialAd() {
         InterstitialAd.load(
@@ -2614,7 +3327,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    // ዝርዝር (ሙዚቃ፣ ፋይሎች፣ የተቀበሉ)፦ ለዘፈንና ለቪዲዮ ▶ ቁልፍ አለው
+    // ዝርዝር (ሙዚቃ፣ ፋይሎች)፦ ለዘፈንና ለቪዲዮ ▶ ቁልፍ አለው
     private inner class ShareItemAdapter(
         ctx: Context,
         private val items: List<ShareItem>
@@ -2642,6 +3355,21 @@ class MainActivity : AppCompatActivity() {
             holder.play.visibility =
                 if (isVideoItem(item) || isAudioItem(item)) View.VISIBLE else View.GONE
 
+            return holder.root
+        }
+    }
+
+    // RECEIVED/SENT ዝርዝር፦ በቀጥታ ሂደት፣ መጠን፣ መቶኛና ✕ ማቋረጫ
+    private inner class TransferAdapter(
+        ctx: Context,
+        private val rows: List<TransferEntry>
+    ) : ArrayAdapter<TransferEntry>(ctx, 0, rows) {
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val holder: TransferRowHolder = (convertView?.tag as? TransferRowHolder) ?: createTransferRow()
+            val e = rows[position]
+            holder.entry = e
+            bindTransferRow(holder, e)
             return holder.root
         }
     }
