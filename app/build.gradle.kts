@@ -11,8 +11,8 @@ android {
         applicationId = "com.zenderx.fileshare"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.5.0-proto"
+        versionCode = 2
+        versionName = "1.0.1"
     }
 
     buildTypes {
