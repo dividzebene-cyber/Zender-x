@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <cache-path name="shared_apk" path="share/" />
-    <external-path name="external_files" path="." />
+<!-- app/src/main/res/xml/file_paths.xml — ነባሩን ፋይል በዚህ ተካው -->
+<paths>
+    <cache-path name="cache" path="." />
+    <files-path name="files" path="." />
+    <external-path name="external" path="." />
+    <external-files-path name="external_files" path="." />
 </paths>
