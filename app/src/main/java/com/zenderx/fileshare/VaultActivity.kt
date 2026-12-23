@@ -5,13 +5,16 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.InputFilter
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
@@ -21,6 +24,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
@@ -48,6 +52,12 @@ class VaultActivity : AppCompatActivity() {
     ) { uris ->
         keepOpen = false
         if (!uris.isNullOrEmpty()) importUris(uris)
+    }
+
+    private val deleteOriginalsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) {
+        Toast.makeText(this, tr("Original files removed"), Toast.LENGTH_SHORT).show()
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
@@ -229,6 +239,7 @@ class VaultActivity : AppCompatActivity() {
         bar.addView(button(tr("Lock"), "#334155") { finish() },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
         root.addView(bar)
+        root.addView(button(tr("Change PIN"), "#1E293B") { showChangePin() })
 
         val empty = label(tr("Vault is empty"))
         val list = ListView(this).apply {
@@ -243,12 +254,12 @@ class VaultActivity : AppCompatActivity() {
         } catch (_: Exception) {
             emptyList()
         }
-        empty.visibility = if (entries.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
+        empty.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
 
         val df = DateFormat.getDateInstance(DateFormat.MEDIUM)
         val rows = entries.map { "🔐 ${it.name}\n    ${formatSize(it.size)} • ${df.format(Date(it.time))}" }
         list.adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, rows) {
-            override fun getView(position: Int, convertView: android.view.View?, parent: ViewGroup): android.view.View {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val v = super.getView(position, convertView, parent) as TextView
                 v.setTextColor(Color.WHITE)
                 v.textSize = 14f
@@ -274,6 +285,34 @@ class VaultActivity : AppCompatActivity() {
                 }
             }
             .show()
+    }
+
+    private fun showChangePin() {
+        root.removeAllViews()
+        val oldPin = pinField(tr("Enter current PIN"))
+        val newPin = pinField(tr("Create a PIN (4–8 digits)"))
+        val confirmPin = pinField(tr("Confirm PIN"))
+        val err = TextView(this).apply { setTextColor(Color.parseColor("#F87171")) }
+        root.addView(title("🔑 " + tr("Change PIN")))
+        root.addView(oldPin)
+        root.addView(newPin)
+        root.addView(confirmPin)
+        root.addView(err)
+        root.addView(button(tr("Save PIN"), "#10B981") {
+            val a = newPin.text.toString()
+            val b = confirmPin.text.toString()
+            when {
+                !VaultStore.verifyPin(this, oldPin.text.toString()) -> err.text = tr("Wrong PIN")
+                !Regex("^\\d{4,8}$").matches(a) -> err.text = tr("PIN must be 4–8 digits")
+                a != b -> err.text = tr("PINs do not match")
+                else -> {
+                    VaultStore.setPin(this, a)
+                    Toast.makeText(this, tr("PIN updated"), Toast.LENGTH_SHORT).show()
+                    showList()
+                }
+            }
+        })
+        root.addView(button(tr("Cancel"), "#334155") { showList() })
     }
 
     private fun confirmDelete(e: VaultEntry) {
@@ -372,15 +411,37 @@ class VaultActivity : AppCompatActivity() {
             .setMessage(tr("Delete the original files after adding them?"))
             .setPositiveButton(tr("Yes, delete")) { _, _ ->
                 io.execute {
+                    val remaining = mutableListOf<Uri>()
                     for (u in uris) {
+                        var deleted = false
                         try {
-                            if (!DocumentsContract.deleteDocument(contentResolver, u)) {
-                                contentResolver.delete(u, null, null)
-                            }
+                            deleted = DocumentsContract.deleteDocument(contentResolver, u)
                         } catch (_: Exception) {
+                        }
+                        if (!deleted) {
                             try {
-                                contentResolver.delete(u, null, null)
+                                deleted = contentResolver.delete(u, null, null) > 0
                             } catch (_: Exception) {
+                            }
+                        }
+                        if (!deleted) remaining.add(u)
+                    }
+                    runOnUiThread {
+                        if (remaining.isEmpty()) {
+                            Toast.makeText(this, tr("Original files removed"), Toast.LENGTH_SHORT).show()
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            try {
+                                val pi = MediaStore.createDeleteRequest(contentResolver, remaining)
+                                keepOpen = true
+                                deleteOriginalsLauncher.launch(
+                                    IntentSenderRequest.Builder(pi.intentSender).build()
+                                )
+                            } catch (_: Exception) {
+                                Toast.makeText(
+                                    this,
+                                    tr("Some original files could not be deleted"),
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             }
                         }
                     }
