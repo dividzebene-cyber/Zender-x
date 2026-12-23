@@ -2,6 +2,7 @@ package com.zenderx.fileshare
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -32,16 +33,39 @@ class VaultEntry(
 // የፋይሎች ስም ዝርዝርም ተመስጥሮ ነው የሚቀመጠው። PIN በ PBKDF2 hash ብቻ ነው የሚቀመጠው (ራሱ PIN አይቀመጥም)።
 object VaultStore {
 
-    private fun masterKey(ctx: Context): MasterKey =
-        MasterKey.Builder(ctx).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+    @Volatile
+    private var cachedMasterKey: MasterKey? = null
 
-    private fun prefs(ctx: Context) = EncryptedSharedPreferences.create(
-        ctx,
-        "zenderx_vault_prefs",
-        masterKey(ctx),
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-    )
+    @Volatile
+    private var cachedPrefs: SharedPreferences? = null
+
+    private fun masterKey(ctx: Context): MasterKey {
+        cachedMasterKey?.let { return it }
+        synchronized(this) {
+            cachedMasterKey?.let { return it }
+            val appCtx = ctx.applicationContext
+            val key = MasterKey.Builder(appCtx).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+            cachedMasterKey = key
+            return key
+        }
+    }
+
+    private fun prefs(ctx: Context): SharedPreferences {
+        cachedPrefs?.let { return it }
+        synchronized(this) {
+            cachedPrefs?.let { return it }
+            val appCtx = ctx.applicationContext
+            val p = EncryptedSharedPreferences.create(
+                appCtx,
+                "zenderx_vault_prefs",
+                masterKey(appCtx),
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+            cachedPrefs = p
+            return p
+        }
+    }
 
     private fun dir(ctx: Context): File {
         val d = File(ctx.filesDir, "vault")
@@ -51,7 +75,7 @@ object VaultStore {
 
     private fun encFile(ctx: Context, id: String): EncryptedFile =
         EncryptedFile.Builder(
-            ctx,
+            ctx.applicationContext,
             File(dir(ctx), "$id.enc"),
             masterKey(ctx),
             EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
@@ -65,9 +89,9 @@ object VaultStore {
         false
     }
 
-    private fun hash(pin: String, salt: ByteArray): ByteArray {
+    private fun hash(pin: String, salt: ByteArray, algorithm: String = "PBKDF2WithHmacSHA256"): ByteArray {
         val spec = PBEKeySpec(pin.toCharArray(), salt, 20000, 256)
-        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
+        return SecretKeyFactory.getInstance(algorithm).generateSecret(spec).encoded
     }
 
     private fun hex(b: ByteArray): String = b.joinToString("") { "%02x".format(it) }
@@ -80,15 +104,25 @@ object VaultStore {
         SecureRandom().nextBytes(salt)
         prefs(ctx).edit()
             .putString("pin_salt", hex(salt))
-            .putString("pin_hash", hex(hash(pin, salt)))
+            .putString("pin_hash", hex(hash(pin, salt, "PBKDF2WithHmacSHA256")))
+            .putString("pin_kdf", "SHA256")
             .apply()
     }
 
     fun verifyPin(ctx: Context, pin: String): Boolean {
         val p = prefs(ctx)
-        val salt = p.getString("pin_salt", null) ?: return false
-        val h = p.getString("pin_hash", null) ?: return false
-        return MessageDigest.isEqual(unhex(h), hash(pin, unhex(salt)))
+        val saltHex = p.getString("pin_salt", null) ?: return false
+        val hashHex = p.getString("pin_hash", null) ?: return false
+        val salt = unhex(saltHex)
+        val expected = unhex(hashHex)
+        val kdf = p.getString("pin_kdf", "SHA1")
+        val algo = if (kdf == "SHA256") "PBKDF2WithHmacSHA256" else "PBKDF2WithHmacSHA1"
+        val actual = hash(pin, salt, algo)
+        val ok = MessageDigest.isEqual(expected, actual)
+        if (ok && kdf != "SHA256") {
+            setPin(ctx, pin)
+        }
+        return ok
     }
 
     // ===== ፋይሎች =====
@@ -126,9 +160,15 @@ object VaultStore {
         prefs(ctx).edit().putString("index", arr.toString()).apply()
     }
 
+    private fun sanitizeVaultName(raw: String): String {
+        val cleaned = raw.replace('/', '_').replace('\\', '_').replace("\u0000", "").trim()
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "vault_file" else cleaned
+    }
+
     @Synchronized
     fun add(ctx: Context, name: String, mime: String, input: InputStream): VaultEntry {
         val id = UUID.randomUUID().toString()
+        val safeName = sanitizeVaultName(name)
         val file = File(dir(ctx), "$id.enc")
         var size = 0L
         try {
@@ -145,7 +185,7 @@ object VaultStore {
             file.delete()
             throw e
         }
-        val entry = VaultEntry(id, name, size, mime, System.currentTimeMillis())
+        val entry = VaultEntry(id, safeName, size, mime, System.currentTimeMillis())
         saveIndex(ctx, list(ctx) + entry)
         return entry
     }
@@ -160,10 +200,12 @@ object VaultStore {
 
     // ፋይሉን ከካዝና አውጥቶ ወደ Downloads/ZenderX ይመልሳል
     fun exportToDownloads(ctx: Context, e: VaultEntry) {
+        val safeName = sanitizeVaultName(e.name)
+        val safeMime = e.mime.ifBlank { "application/octet-stream" }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, e.name)
-                put(MediaStore.Downloads.MIME_TYPE, e.mime)
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, safeMime)
                 put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/ZenderX")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
@@ -185,12 +227,12 @@ object VaultStore {
         } else {
             val d = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "ZenderX")
             if (!d.exists()) d.mkdirs()
-            var target = File(d, e.name)
+            var target = File(d, safeName)
             var n = 1
             while (target.exists()) {
-                val dot = e.name.lastIndexOf('.')
-                val base = if (dot > 0) e.name.substring(0, dot) else e.name
-                val ext = if (dot > 0) e.name.substring(dot) else ""
+                val dot = safeName.lastIndexOf('.')
+                val base = if (dot > 0) safeName.substring(0, dot) else safeName
+                val ext = if (dot > 0) safeName.substring(dot) else ""
                 target = File(d, "${base}_($n)$ext")
                 n++
             }
