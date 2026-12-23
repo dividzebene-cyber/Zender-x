@@ -15,10 +15,14 @@ import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.Locale
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 // MainActivity ለ WebShareActivity የተመረጡትን ፋይሎች የሚያስተላልፍበት ቦታ
 object WebShareHolder {
@@ -60,7 +64,13 @@ class WebShareServer(
 
         // የመግቢያ ገጽ (ራሱ ምንም ፋይል አይይዝም)
         if (uri == "/" || uri == "/index.html") {
-            return noStore(newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", PAGE.replace("__AM__", if (amharic) "true" else "false")))
+            return noStore(
+                newFixedLengthResponse(
+                    Response.Status.OK,
+                    "text/html; charset=utf-8",
+                    PAGE.replace("__AM__", if (amharic) "true" else "false")
+                )
+            )
         }
         if (uri == "/api/login" && session.method == Method.POST) {
             return login(session)
@@ -90,16 +100,21 @@ class WebShareServer(
                 val files = HashMap<String, String>()
                 try {
                     session.parseBody(files)
+                    val t = (session.parms["text"] ?: "").take(100_000)
+                    onText(t)
+                    return json(Response.Status.OK, "{\"ok\":true}")
                 } catch (e: Exception) {
                     return json(Response.Status.BAD_REQUEST, "{\"error\":\"bad\"}")
+                } finally {
+                    cleanupTempFiles(files)
                 }
-                val t = (session.parms["text"] ?: "").take(100_000)
-                onText(t)
-                return json(Response.Status.OK, "{\"ok\":true}")
             }
             val o = JSONObject()
             o.put("text", sharedText)
             return json(Response.Status.OK, o.toString())
+        }
+        if (uri == "/dl/zip") {
+            return downloadAllZip()
         }
         if (uri.startsWith("/dl/")) {
             val idx = uri.substring(4).toIntOrNull() ?: return text(Response.Status.NOT_FOUND, "Not found")
@@ -123,32 +138,34 @@ class WebShareServer(
         val files = HashMap<String, String>()
         try {
             session.parseBody(files)
+            val given = session.parms["pin"] ?: ""
+            val ok = MessageDigest.isEqual(given.toByteArray(), pin.toByteArray())
+            if (!ok) {
+                synchronized(lock) {
+                    failures++
+                    if (failures >= 5) {
+                        failures = 0
+                        lockedUntil = System.currentTimeMillis() + 60_000L
+                    }
+                }
+                return json(Response.Status.UNAUTHORIZED, "{\"error\":\"pin\"}")
+            }
+            synchronized(lock) { failures = 0 }
+
+            val bytes = ByteArray(16)
+            random.nextBytes(bytes)
+            val token = bytes.joinToString("") { "%02x".format(it) }
+            tokens.add(token)
+            onEvent("A device connected")
+
+            val resp = json(Response.Status.OK, "{\"ok\":true}")
+            resp.addHeader("Set-Cookie", "zx=$token; Path=/; HttpOnly; SameSite=Strict")
+            return resp
         } catch (e: Exception) {
             return text(Response.Status.BAD_REQUEST, "Bad request")
+        } finally {
+            cleanupTempFiles(files)
         }
-        val given = session.parms["pin"] ?: ""
-        val ok = MessageDigest.isEqual(given.toByteArray(), pin.toByteArray())
-        if (!ok) {
-            synchronized(lock) {
-                failures++
-                if (failures >= 5) {
-                    failures = 0
-                    lockedUntil = System.currentTimeMillis() + 60_000L
-                }
-            }
-            return json(Response.Status.UNAUTHORIZED, "{\"error\":\"pin\"}")
-        }
-        synchronized(lock) { failures = 0 }
-
-        val bytes = ByteArray(16)
-        random.nextBytes(bytes)
-        val token = bytes.joinToString("") { "%02x".format(it) }
-        tokens.add(token)
-        onEvent("A device connected")
-
-        val resp = json(Response.Status.OK, "{\"ok\":true}")
-        resp.addHeader("Set-Cookie", "zx=$token; Path=/; HttpOnly; SameSite=Strict")
-        return resp
     }
 
     private fun isAuthed(session: IHTTPSession): Boolean {
@@ -222,6 +239,46 @@ class WebShareServer(
         return noStore(resp)
     }
 
+    // ሁሉንም የተመረጡ ፋይሎች በአንድ ZIP ማውረድ (በተለይ ለ PC / iPhone ቀላል ነው)
+    private fun downloadAllZip(): Response {
+        val validItems = items.filter { sizeOf(it) > 0L }
+        if (validItems.isEmpty()) return text(Response.Status.NOT_FOUND, "No files")
+        val zipFile = File(ctx.cacheDir, "webshare_bundle.zip")
+        try {
+            val usedNames = HashSet<String>()
+            ZipOutputStream(FileOutputStream(zipFile)).use { zos ->
+                zos.setLevel(Deflater.BEST_SPEED)
+                for (item in validItems) {
+                    val base = fileNameOf(item)
+                    val dot = base.lastIndexOf('.')
+                    val stem = if (dot > 0) base.substring(0, dot) else base
+                    val ext = if (dot > 0) base.substring(dot) else ""
+                    var entryName = base
+                    var n = 1
+                    while (!usedNames.add(entryName)) {
+                        entryName = "${stem}_($n)$ext"
+                        n++
+                    }
+                    zos.putNextEntry(ZipEntry(entryName))
+                    openStream(item).use { input -> input.copyTo(zos, 256 * 1024) }
+                    zos.closeEntry()
+                }
+            }
+            onEvent("Sending ZIP (${validItems.size} files)")
+            val fis = FileInputStream(zipFile)
+            val resp = newFixedLengthResponse(
+                Response.Status.OK,
+                "application/zip",
+                fis,
+                zipFile.length()
+            )
+            resp.addHeader("Content-Disposition", contentDisposition("ZenderX_Files.zip"))
+            return noStore(resp)
+        } catch (e: Exception) {
+            return text(Response.Status.INTERNAL_ERROR, "ZIP failed")
+        }
+    }
+
     private fun rangeError(total: Long): Response {
         val r = newFixedLengthResponse(Response.Status.RANGE_NOT_SATISFIABLE, "text/plain", "Bad range")
         r.addHeader("Content-Range", "bytes */$total")
@@ -240,18 +297,28 @@ class WebShareServer(
         val files = HashMap<String, String>()
         try {
             session.parseBody(files)
-        } catch (e: Exception) {
-            return json(Response.Status.BAD_REQUEST, "{\"error\":\"upload\"}")
-        }
-        val tmpPath = files["file"] ?: return json(Response.Status.BAD_REQUEST, "{\"error\":\"nofile\"}")
-        val rawName = session.parms["file"] ?: ("upload_" + System.currentTimeMillis())
-        val name = sanitizeName(rawName)
-        return try {
+            val tmpPath = files["file"] ?: return json(Response.Status.BAD_REQUEST, "{\"error\":\"nofile\"}")
+            val rawName = session.parms["file"] ?: ("upload_" + System.currentTimeMillis())
+            val name = sanitizeName(rawName)
             saveToDownloads(File(tmpPath), name)
             onEvent("Received: $name")
-            json(Response.Status.OK, "{\"ok\":true}")
+            return json(Response.Status.OK, "{\"ok\":true}")
+        } catch (e: IOException) {
+            return json(Response.Status.BAD_REQUEST, "{\"error\":\"upload\"}")
         } catch (e: Exception) {
-            json(Response.Status.INTERNAL_ERROR, "{\"error\":\"save\"}")
+            return json(Response.Status.INTERNAL_ERROR, "{\"error\":\"save\"}")
+        } finally {
+            cleanupTempFiles(files)
+        }
+    }
+
+    private fun cleanupTempFiles(files: Map<String, String>) {
+        for (path in files.values) {
+            try {
+                val f = File(path)
+                if (f.exists()) f.delete()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -421,6 +488,7 @@ button{background:#10B981;color:#fff;border:0;border-radius:10px;padding:12px 20
 </div>
 <div id="main" style="display:none">
 <h2 data-k="dl_h"></h2>
+<div id="dl_zip_wrap" style="display:none;margin-bottom:10px"><a id="dl_zip" class="row" href="/dl/zip" style="background:#064E3B;border:1px solid #10B981"><span>📦 Download all as ZIP</span><small>ZIP</small></a></div>
 <div id="files"></div>
 <h2 data-k="up_h"></h2>
 <div class="box"><input id="fi" type="file" multiple><button id="up" data-k="upload"></button></div>
@@ -480,7 +548,8 @@ function loadList(onAuthFail){
     showMain();
     var list=JSON.parse(x.responseText);
     var box=g('files');box.textContent='';
-    if(!list.length){box.textContent=T('nofiles');}
+    if(!list.length){g('dl_zip_wrap').style.display='none';box.textContent=T('nofiles');}
+    else{g('dl_zip_wrap').style.display='block';}
     list.forEach(function(f){
       var a=document.createElement('a');a.className='row';a.href='/dl/'+f.i;
       var s=document.createElement('span');s.textContent=f.name;
