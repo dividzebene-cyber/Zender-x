@@ -143,7 +143,7 @@ class WebShareActivity : AppCompatActivity() {
 
         // ጽሑፍ ማጋራት (clipboard)
         etSharedText = EditText(this).apply {
-            hint = tr("Text to share with the other device")
+            this.hint = tr("Text to share with the other device")
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
             setBackgroundColor(Color.parseColor("#1E293B"))
