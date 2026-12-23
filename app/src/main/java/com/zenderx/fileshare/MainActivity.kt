@@ -2,7 +2,6 @@ package com.zenderx.fileshare
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.BroadcastReceiver
@@ -10,8 +9,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -121,22 +120,18 @@ data class ShareItem(
     val packageName: String? = null
 )
 
-// የማስተላለፍ ሁኔታዎች
 const val ST_QUEUED = 0
 const val ST_ACTIVE = 1
 const val ST_DONE = 2
 const val ST_CANCELLED = 3
 const val ST_FAILED = 4
 
-// የመረጃ ፍሬም ምልክቶች (መላክ)
 const val FRAME_END = 0
 const val FRAME_CANCEL = -1
 
-// ከተቀባዩ ወደ ላኪ የሚሄዱ የመሰረዝ ትዕዛዞች
 const val CTRL_CANCEL_FILE = 1
 const val CTRL_CANCEL_ALL = 2
 
-// በዝርዝሩ ውስጥ የሚታይ አንድ ፋይል (ተልኳል/ተቀብሏል/በሂደት ላይ)
 class TransferEntry(
     val id: Long,
     val name: String,
@@ -151,18 +146,15 @@ class TransferEntry(
     @Volatile var cancelRequested: Boolean = false
     @Volatile var cancelSignaled: Boolean = false
     @Volatile var note: String = ""
-    // አዲስ፦ የተጠናቀቀ ማስተላለፍ አማካይ ፍጥነት (MB/s)፤ 0 ከሆነ አይታይም
     @Volatile var speedMbps: Double = 0.0
     var createdAt: Long = System.currentTimeMillis()
 }
 
-// አንድ ሙሉ የመላክ ወይም የመቀበል ቡድን
 class TransferBatch {
     @Volatile var cancelAll: Boolean = false
     @Volatile var cancelAllSignaled: Boolean = false
 }
 
-// ላኪው ለተቀባዩ የሚልከው የፋይል መግለጫ (ለዝውውር መቀጠል)
 class ManifestEntry(val name: String, val size: Long, val key: String)
 
 class MainActivity : AppCompatActivity() {
@@ -175,19 +167,15 @@ class MainActivity : AppCompatActivity() {
     private val socketBufferSize = 1024 * 1024
     private val maxFilesPerBatch = 500
 
-    // ===== ማስታወቂያ (AdMob) =====
     private var bannerAdView: AdView? = null
     private var interstitialAd: InterstitialAd? = null
     private var lastInterstitialTime = 0L
     private var interstitialLoadedAt = 0L
     private var interstitialShowScheduled = false
     private var transferCompleteCount = 0
-
-    // አዲስ፦ ማስታወቂያ በአንድ ጊዜ ሁለት ጊዜ እንዳይጫን እና ቢከሽፍ እንደገና (ቢበዛ 3 ጊዜ) እንዲሞክር
     private var isLoadingInterstitial = false
     private var interstitialRetryCount = 0
 
-    // ሙከራ (debug) ግንባታ ላይ የGoogle ናሙና መታወቂያ፤ እውነተኛ (release) ግንባታ ላይ እውነተኛው
     private val useTestAds: Boolean
         get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
@@ -238,11 +226,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSelectAllToggle: Button
     private lateinit var btnPickDocumentFiles: Button
 
-    // ፎቶ/ቪዲዮ/አፕ በሳጥን ረድፍ ለማሳየት
     private lateinit var gridItems: GridView
     private lateinit var gridAdapter: MediaGridAdapter
 
-    // RECEIVED ትር፦ ንዑስ ትሮች እና የማስተላለፊያ ዝርዝር
     private lateinit var subTabBar: LinearLayout
     private lateinit var btnSubReceived: Button
     private lateinit var btnSubSent: Button
@@ -310,7 +296,6 @@ class MainActivity : AppCompatActivity() {
         val displayName: String
     )
 
-    // ድንክዬ ምስሎች ማስቀመጫ (ደግመው እንዳይጫኑ)
     private val thumbCache = object : LruCache<String, Bitmap>(
         (Runtime.getRuntime().maxMemory() / 8L).toInt().coerceAtLeast(4 * 1024 * 1024)
     ) {
@@ -337,30 +322,31 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var isGroupOwner = false
 
-    // አዲስ፦ የዚህ ስልክ Wi-Fi Direct ስም (በQR ውስጥ ይገባል) እና ከQR የተቃኘው የተቀባይ ስም
     @Volatile
     private var thisDeviceName: String? = null
 
     @Volatile
+    private var thisDeviceMac: String? = null
+
+    // QR pairing metadata (supports name, MAC address, and fallback IP)
+    @Volatile
     private var scanTargetName: String? = null
 
-    // ===== ባለ አንድ አቅጣጫ ራዳር (v2)፦ ተቀባይ ይታያል፣ ላኪ ብቻ ይፈልጋል =====
-    // true ከሆነ ይህ ስልክ ተቀባይ ነው (ሌሎችን አይፈልግም፤ ራሱን ብቻ ያሳያል)
+    @Volatile
+    private var scanTargetMac: String? = null
+
+    @Volatile
+    private var scanTargetIp: String? = null
+
     @Volatile
     private var isReceiverRole = false
 
-    // ላኪው ተቀባይን ከራዳር ሲነካ true ይሆናል፤ ግንኙነቱ እንደተፈጠረ ፋይሎቹ በራስ-ሰር ይላካሉ
     private val pendingAutoSend = AtomicBoolean(false)
-
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
-    // የ RECEIVE ቁልፍ የመጀመሪያ መልክ (ከላኪነት ስንመለስ ለመመለስ)
     private var receiveDefaultText: CharSequence? = null
     private var receiveDefaultBg: android.graphics.drawable.Drawable? = null
 
-    // Wi-Fi Direct ፍለጋ ከ~2 ደቂቃ በኋላ ይቆማል፤ ተቀባዩ ሁልጊዜ እንዲታይ በየ45 ሰከንዱ እንደገና ይነሳል
-    // ፍጥነት፦ ግንኙነት ከተፈጠረ በኋላ ወይም ማስተላለፍ ሲካሄድ ፍለጋ (scan) መደረግ የለበትም፤
-    // ፍለጋ የ Wi-Fi ሬዲዮውን ከዳታ ማስተላለፍ ስለሚያዘናጋ ፍጥነቱን በእጅጉ ይቀንሳል።
     @Volatile
     private var p2pGroupFormed = false
 
@@ -387,11 +373,8 @@ class MainActivity : AppCompatActivity() {
     private var currentPlayingTitle: String? = null
     private var pendingInstallItem: ShareItem? = null
     private var hideDashboardRunnable: Runnable? = null
-
-    // ከSettings ስንመለስ ዝርዝሩን ለማደስ
     private var waitingForSettings = false
 
-    // ፍጥነት፦ ማስተላለፍ ሲካሄድ ስክሪንና Wi-Fi እንዳይተኙ
     private var wifiLock: WifiManager.WifiLock? = null
     private val activeTransfers = AtomicInteger(0)
 
@@ -405,7 +388,6 @@ class MainActivity : AppCompatActivity() {
         loadItemsForTab(currentTab)
     }
 
-    // አዲስ፦ በ ZenderX ውስጥ ያለ ካሜራ QR ስካነር (ZXing Embedded)፤ የካሜራ ፈቃድ ራሱ ይጠይቃል
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val text = result.contents
         if (!text.isNullOrBlank()) {
@@ -420,7 +402,6 @@ class MainActivity : AppCompatActivity() {
         updateStorageInfo()
     }
 
-    // አዲስ፦ ወደ ካዝና ከገባ በኋላ ዋናውን ፎቶ/ቪዲዮ ለመሰረዝ የሲስተም ማረጋገጫ (Android 11+)
     private val deleteRequestLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) {
@@ -476,7 +457,6 @@ class MainActivity : AppCompatActivity() {
             requestNeededPermissions()
             updateStorageInfo()
             generateRealDeviceQr()
-            // አዲስ፦ ከ7 ቀን በላይ የቆዩ ያልተሟሉ (partial) ፋይሎችን ማጽዳት
             ioExecutor.execute { cleanOldPartials() }
             startReceiveServerIfNeeded()
             loadItemsForTab("APP")
@@ -512,7 +492,6 @@ class MainActivity : AppCompatActivity() {
             lower.endsWith(".ogg") || lower.endsWith(".aac") || lower.endsWith(".flac")
     }
 
-    // ▶ ሲነካ ቪዲዮ ወይም ሙዚቃ ወዲያው ይጫወታል
     private fun playItemInApp(item: ShareItem) {
         when {
             isVideoItem(item) -> playVideoInApp(item)
@@ -594,7 +573,6 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { toggleSelectAllVisible() }
         }
 
-        // አዲስ፦ Web Share ቁልፍ (PC / iPhone በ browser እንዲገናኙ)
         val btnWebShare = Button(this).apply {
             text = "🌐 Web"
             textSize = 11f
@@ -702,8 +680,6 @@ class MainActivity : AppCompatActivity() {
         parentLayout.addView(speedDashboardCard, listIndex)
         parentLayout.addView(selectionBar, listIndex + 1)
 
-        // ባነር ማስታወቂያ (ከታች) — አዲስ፦ ሙሉ ስፋት የሚሞላ Anchored Adaptive Banner
-        // (በግራና በቀኝ ያሉት የ dp(10) ህዳጎች = 20dp ይቀነሳሉ)
         val dm = resources.displayMetrics
         val adWidthDp = ((dm.widthPixels / dm.density).toInt() - 20).coerceAtLeast(320)
         val adaptiveSize = AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(this, adWidthDp)
@@ -722,8 +698,6 @@ class MainActivity : AppCompatActivity() {
         bannerAdView = banner
         parentLayout.addView(banner)
     }
-
-    // ===== ሳጥን ረድፍ (Grid) =====
 
     private fun setupGrid() {
         gridItems = GridView(this).apply {
@@ -745,8 +719,6 @@ class MainActivity : AppCompatActivity() {
         }
         parentLayout.addView(gridItems, parentLayout.indexOfChild(lvItems) + 1, newLp)
     }
-
-    // ===== RECEIVED ንዑስ ትሮች (📥 RECEIVED / 📤 SENT) =====
 
     private fun setupSubTabs() {
         subTabBar = LinearLayout(this).apply {
@@ -785,7 +757,6 @@ class MainActivity : AppCompatActivity() {
                 rebuildTransferRows()
             }
         }
-        // አዲስ፦ tr("Clear") ቁልፍ (በ SENT ትር ላይ ብቻ ይታያል)
         btnClearHistory = Button(this).apply {
             text = tr("🗑 Clear")
             textSize = 12f
@@ -818,7 +789,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // አዲስ፦ የተላኩ ታሪክን ማጽዳት (ማረጋገጫ ይጠይቃል፤ ዋናዎቹ ፋይሎች አይሰረዙም)
     private fun confirmClearHistory() {
         AlertDialog.Builder(this)
             .setTitle(tr("Clear sent history?"))
@@ -833,9 +803,6 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // ንዑስ ትሮቹ ከዝርዝሩ በላይ ሁልጊዜ እንዲታዩ ያደርጋል።
-    // ማስታወሻ፦ ወላጁ LinearLayout ከሆነ bringToFront() እይታውን ወደ መጨረሻ (ከዝርዝሩ በታች) ያንቀሳቅሰዋል፤
-    // ስለዚህ በዚያ ጊዜ ቦታውን ሳንቀይር በ elevation ብቻ ከላይ እናደርገዋለን።
     private fun keepSubTabsOnTop() {
         subTabBar.visibility = View.VISIBLE
         subTabBar.alpha = 1f
@@ -860,7 +827,6 @@ class MainActivity : AppCompatActivity() {
 
         if (tab == "RECEIVED") {
             if (lvItems.adapter !== transferAdapter) lvItems.adapter = transferAdapter
-            // 📥 RECEIVED / 📤 SENT ንዑስ ትሮች በ RECEIVED ትር ውስጥ ሁልጊዜ ይታያሉ
             subTabBar.visibility = View.VISIBLE
             keepSubTabsOnTop()
         } else {
@@ -870,7 +836,6 @@ class MainActivity : AppCompatActivity() {
         updateSubTabButtons()
     }
 
-    // ትር መምረጥ (በመንካት ወይም በራስ-ሰር)
     private fun selectTab(tabName: String) {
         currentTab = tabName
         btnPickDocumentFiles.visibility = if (tabName == "FILES") View.VISIBLE else View.GONE
@@ -888,7 +853,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ወደ RECEIVED ትር ሄዶ ንዑስ ትሩን (SENT ወይም RECEIVED) መምረጥ
     private fun goToTransfers(sent: Boolean) {
         transferSubTab = if (sent) "SENT" else "RECEIVED"
         if (currentTab != "RECEIVED") {
@@ -905,12 +869,10 @@ class MainActivity : AppCompatActivity() {
         if (::transferAdapter.isInitialized) transferAdapter.notifyDataSetChanged()
     }
 
-    // የሂደት ቁጥሮች ብቻ ሲቀየሩ ዝርዝሩን ማደስ
     private fun refreshTransferProgress() {
         if (::transferAdapter.isInitialized) transferAdapter.notifyDataSetChanged()
     }
 
-    // የሚታየውን የማስተላለፊያ ዝርዝር እንደገና መገንባት (አዲሱ ከላይ)
     private fun rebuildTransferRows() {
         val q = etSearch.text?.toString().orEmpty().trim().lowercase(Locale.US)
         val source: List<TransferEntry> = if (transferSubTab == "SENT") {
@@ -1022,7 +984,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(caption)
         root.addView(play)
         root.addView(badge)
-        // ✓ ምልክት እና ▶ ሁልጊዜ ከምስሉ፣ ከመጋረጃው (tint) እና ከጽሑፉ በላይ እንዲታዩ
         play.bringToFront()
         badge.bringToFront()
 
@@ -1088,7 +1049,6 @@ class MainActivity : AppCompatActivity() {
         return holder
     }
 
-    // ድንክዬ ምስል ወይም የአፕ አዶ መጫን (ከUI ክር ውጪ ይሠራል)
     private fun loadThumbnailBitmap(item: ShareItem, sizePx: Int): Bitmap? {
         return try {
             val pkg = item.packageName
@@ -1105,7 +1065,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // አንድ መንገድ ቢከሽፍ ቀጣዩን ይሞክራል
     @Suppress("DEPRECATION")
     private fun loadMediaThumbnail(item: ShareItem, sizePx: Int): Bitmap? {
         val isVideo = item.mimeType.startsWith("video/") || isVideoItem(item)
@@ -1245,14 +1204,11 @@ class MainActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) {}
         })
 
-        // የ RECEIVE ቁልፍ የመጀመሪያ መልክ ተቀምጦ ይቆያል
         receiveDefaultText = btnReceive.text
         receiveDefaultBg = btnReceive.background?.constantState?.newDrawable()?.mutate()
 
-        // QR / Connect፦ ላኪ ሆኖ ራዳሩን ይከፍታል (ተቀባዮችን ይፈልጋል)
         btnQrConnect.setOnClickListener {
             if (p2pGroupFormed) {
-                // ቀድሞ ተገናኝተናል፤ እንደገና መፈለግ ፍጥነትን ስለሚቀንስ መጀመሪያ ማቋረጥ ይጠይቃል
                 confirmDisconnectAndRescan()
             } else if (connectionPanel.visibility != View.VISIBLE || isReceiverRole) {
                 startSenderRadarScan()
@@ -1280,17 +1236,14 @@ class MainActivity : AppCompatActivity() {
             }
             val targetIp = connectedPeerIp
             if (!targetIp.isNullOrBlank()) {
-                // ቀድሞ ከተገናኘን እንደገና መገናኘት አያስፈልግም፤ ሚናው ተቀባይም ቢሆን በቀጥታ ይልካል
                 switchToSenderRole()
                 sendSelectedFilesToPeer(targetIp)
             } else {
-                // ላኪ ሆኖ ተቀባዮችን በራዳር ላይ ይፈልጋል፤ ተቀባይ ሲነካ ፋይሎቹ በራስ-ሰር ይላካሉ
                 startSenderRadarScan()
                 Toast.makeText(this, tr("Tap a receiver on the radar to send"), Toast.LENGTH_SHORT).show()
             }
         }
 
-        // Receive፦ ይህ ስልክ ብቻ ይታያል (broadcast)፤ ሌሎች ስልኮችን አይፈልግም
         btnReceive.setOnClickListener {
             startReceiveBroadcastMode()
         }
@@ -1327,7 +1280,6 @@ class MainActivity : AppCompatActivity() {
         lvPeers.setOnItemClickListener { _, _, position, _ ->
             if (isReceiverRole) return@setOnItemClickListener
             if (position in peers.indices) {
-                // ግንኙነቱ እንደተፈጠረ የተመረጡት ፋይሎች በራስ-ሰር እንዲላኩ ምልክት እናደርጋለን
                 pendingAutoSend.set(true)
                 connectToPeer(peers[position])
             }
@@ -1634,7 +1586,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ደህንነቱ የተጠበቀ የይዘት አድራሻ (content://) ይመረጣል
     private fun resolvePlayableUri(item: ShareItem): Uri? {
         item.uri?.let { return it }
         if (!item.filePath.isNullOrBlank()) {
@@ -1694,7 +1645,6 @@ class MainActivity : AppCompatActivity() {
             pendingInstallItem = null
             installApkItem(pending)
         }
-        // ከSettings ሲመለሱ ዝርዝሩን እንደገና ጫን
         if (waitingForSettings) {
             waitingForSettings = false
             loadItemsForTab(currentTab)
@@ -1718,7 +1668,6 @@ class MainActivity : AppCompatActivity() {
         connectionPanel.visibility = if (show) View.VISIBLE else View.GONE
     }
 
-    // አዲስ፦ Transfer Center — ሁሉም ባህሪያት በአንድ ምናሌ
     private fun showSendReceiveChooserDialog() {
         val summary = trf(
             "Sent: %d | Received: %d | Total: %s",
@@ -1755,8 +1704,6 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // ===== አዲስ ባህሪዎች፦ ካዝና፣ ZIP፣ Clipboard፣ ቋንቋ =====
-
     private fun outgoingDir(): File {
         val d = File(cacheDir, "outgoing")
         if (!d.exists()) d.mkdirs()
@@ -1772,7 +1719,6 @@ class MainActivity : AppCompatActivity() {
         recreate()
     }
 
-    // አማርኛ ሲመረጥ በ layout ውስጥ ያሉ ቋሚ ቁልፎችን ጽሑፍ ይቀይራል
     private fun applyLanguageToStaticViews() {
         if (!Lang.amharic) return
         tabReceived.text = "የደረሱ"
@@ -1789,7 +1735,6 @@ class MainActivity : AppCompatActivity() {
         etSearch.hint = "ፈልግ"
     }
 
-    // ፋይሉን አመስጥሮ ወደ ካዝና ያስገባል፤ ዋናውን ይሰርዛል
     private fun moveToVault(item: ShareItem) {
         if (!VaultStore.hasPin(this)) {
             Toast.makeText(this, tr("Open Private Vault first to set a PIN"), Toast.LENGTH_LONG).show()
@@ -1859,7 +1804,6 @@ class MainActivity : AppCompatActivity() {
         return deleted
     }
 
-    // የተመረጡትን ፋይሎች ወደ አንድ ZIP በማሳምቅ ለመላክ ያዘጋጃል
     private fun zipSelected() {
         if (selectedItems.isEmpty()) {
             Toast.makeText(this, tr("Select files first"), Toast.LENGTH_SHORT).show()
@@ -1907,7 +1851,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // የ clipboard ጽሑፍን እንደ .txt ፋይል ለመላክ ያዘጋጃል
     private fun sendClipboardText() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
         val clip = cm.primaryClip
@@ -1934,13 +1877,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // አዲስ፦ Web Share፦ የተመረጡትን ፋይሎች ለ PC / iPhone በ browser እንዲወርዱ ያደርጋል
     private fun openWebShare() {
         WebShareHolder.items = selectedItems.values.toList()
         startActivity(Intent(this, WebShareActivity::class.java))
     }
 
-    // አዲስ፦ ቀድሞ ከተገናኘን፣ ራዳሩን ሳንከፍት በመጨረሻው connectedPeerIp ወዲያው መላክ
     private fun quickSend() {
         val ip = connectedPeerIp
         if (ip.isNullOrBlank() || !p2pGroupFormed) {
@@ -1955,7 +1896,6 @@ class MainActivity : AppCompatActivity() {
         sendSelectedFilesToPeer(ip)
     }
 
-    // አዲስ፦ የተጫነውን ZenderX APK ወደ cache ኮፒ አድርጎ በ FileProvider በኩል ለጓደኛ ይልካል
     private fun shareZenderXApp() {
         ioExecutor.execute {
             try {
@@ -2048,11 +1988,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             runOnUiThread {
-                // ተጠቃሚው ወደ ሌላ ትር ከተሸጋገረ የድሮውን ውጤት አታሳይ
                 if (tab != currentTab) return@runOnUiThread
 
                 if (tab == "RECEIVED") {
-                    // ከDownloads/ZenderX ብቻ የተነበቡ (ከአፑ መዝጋት በኋላም ይቀራሉ)
                     persistedReceived = loaded.map { wrapDone(it) }
                     rebuildTransferRows()
                     return@runOnUiThread
@@ -2172,7 +2110,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // በZenderX የተቀበልናቸው ብቻ (Downloads/ZenderX)
     private fun loadReceivedItems(out: MutableList<ShareItem>) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val projection = arrayOf(
@@ -2239,7 +2176,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // እውነተኛ MIME አይነት ከፋይል ቅጥያ
     private fun guessMimeType(fileName: String): String {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
         if (ext.isNotEmpty()) {
@@ -2260,11 +2196,35 @@ class MainActivity : AppCompatActivity() {
         refreshLists()
     }
 
-    // QR ውስጥ የሚገባው ስም የ Wi-Fi Direct ስም ነው (thisDeviceName)፤ ላኪው በዚህ ስም ተቀባዩን በራዳር ያገኛል
+    private fun getLocalP2pOrWifiIpv4(): String? {
+        val candidates = mutableListOf<String>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            for (nif in ifaces) {
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    val ip = addr.hostAddress ?: continue
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        if (nif.name.startsWith("p2p", ignoreCase = true) || ip.startsWith("192.168.49.")) {
+                            return ip
+                        }
+                        candidates.add(ip)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return candidates.firstOrNull()
+    }
+
+    // Encode device name, MAC address, and current IPv4 in the QR payload for reliable matching
     private fun generateRealDeviceQr() {
-        val deviceName = thisDeviceName ?: Build.MODEL ?: "ZenderX-Device"
-        val ipHint = connectedPeerIp ?: "192.168.49.1"
-        val payload = "ZENDERX_P2P|$deviceName|$ipHint|$transferPort"
+        val deviceName = (thisDeviceName ?: Build.MODEL ?: "ZenderX-Device").replace("|", "/")
+        val mac = (thisDeviceMac ?: "").trim().uppercase(Locale.US)
+        val ipHint = connectedPeerIp ?: getLocalP2pOrWifiIpv4() ?: "192.168.49.1"
+        val payload = "ZENDERX_P2P|$deviceName|$ipHint|$transferPort|$mac"
         tvQrInfo.text = "Device: $deviceName (Port $transferPort)"
 
         val size = dp(180).coerceAtLeast(240)
@@ -2288,7 +2248,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // አዲስ፦ በ ZenderX ውስጥ ካሜራውን በቀጥታ ይከፍታል (ውጫዊ አፕ አያስፈልግም)
     private fun startQrScanner() {
         val options = ScanOptions().apply {
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -2303,48 +2262,118 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // የተቃኘው ስም ያለው ተቀባይ በራዳር ዝርዝር ውስጥ ካለ ወዲያው ያገናኛል
+    private fun normalizeDeviceName(name: String?): String {
+        return name.orEmpty()
+            .replace(Regex("\\s*\\([^)]*\\)$"), "")
+            .trim()
+            .lowercase(Locale.US)
+    }
+
+    // Match scanned QR target by MAC address first, then exact/normalized device name
+    private fun findMatchingPeer(): WifiP2pDevice? {
+        val targetMac = scanTargetMac?.trim()?.uppercase(Locale.US)
+        if (!targetMac.isNullOrBlank() && targetMac != "02:00:00:00:00:00") {
+            peers.firstOrNull { it.deviceAddress.equals(targetMac, ignoreCase = true) }?.let { return it }
+        }
+        val targetName = scanTargetName?.trim().orEmpty()
+        if (targetName.isNotEmpty()) {
+            peers.firstOrNull { it.deviceName.equals(targetName, ignoreCase = true) }?.let { return it }
+            val normTarget = normalizeDeviceName(targetName)
+            if (normTarget.isNotEmpty()) {
+                peers.firstOrNull {
+                    val normPeer = normalizeDeviceName(it.deviceName)
+                    normPeer == normTarget || normPeer.contains(normTarget) || normTarget.contains(normPeer)
+                }?.let { return it }
+            }
+        }
+        return null
+    }
+
     private fun tryConnectScannedTarget() {
-        val target = scanTargetName ?: return
-        val device = peers.firstOrNull { it.deviceName == target } ?: return
+        if (scanTargetName == null && scanTargetMac == null) return
+        val device = findMatchingPeer() ?: return
         scanTargetName = null
+        scanTargetMac = null
+        scanTargetIp = null
         pendingAutoSend.set(true)
         connectToPeer(device)
+    }
+
+    private fun probeDirectIpReachability(ip: String, onReachable: (String) -> Unit) {
+        if (isSelfIp(ip)) return
+        ioExecutor.execute {
+            val reachable = try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(ip, transferPort), 1500)
+                    true
+                }
+            } catch (_: Exception) {
+                false
+            }
+            if (reachable) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || p2pGroupFormed) return@runOnUiThread
+                    connectedPeerIp = ip
+                    scanTargetName = null
+                    scanTargetMac = null
+                    scanTargetIp = null
+                    updateStatus(trf("Connected via QR IP (%s) — tap SEND", ip))
+                    onReachable(ip)
+                }
+            }
+        }
     }
 
     private fun handleScannedQrData(raw: String) {
         val parts = raw.split("|")
         if (parts.size >= 2 && parts[0] == "ZENDERX_P2P") {
-            // QR የሚቃኘው ስልክ ላኪ ነው
             switchToSenderRole()
-            val targetName = parts[1]
+            val targetName = parts[1].trim()
+            val ipHint = parts.getOrNull(2)?.trim().orEmpty()
+            val macHint = parts.getOrNull(4)?.trim()?.uppercase(Locale.US).orEmpty()
+
             tvConnectionHeader.text = "Connecting: $targetName"
 
-            if (p2pGroupFormed) {
+            if (p2pGroupFormed && !connectedPeerIp.isNullOrBlank()) {
                 updateStatus(tr("Already connected — tap SEND to send files"))
                 return
             }
 
             scanTargetName = targetName
+            scanTargetMac = macHint.ifBlank { null }
+            scanTargetIp = ipHint.takeIf { it.matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+")) && !isSelfIp(it) }
+
             updateStatus("QR scanned — looking for $targetName...")
             lvPeers.visibility = View.VISIBLE
             toggleConnectionPanel(show = true)
 
-            // ቀድሞ በዝርዝሩ ውስጥ ካለ ወዲያው ያገናኛል፤ ካልሆነ ፍለጋ ይጀምራል
             tryConnectScannedTarget()
-            if (scanTargetName != null) {
+            if (scanTargetName != null || scanTargetMac != null) {
                 discoverPeers()
-                // ለ30 ሰከንድ ካልተገኘ ተጠቃሚው ከራዳር በእጅ እንዲመርጥ ይነገረዋል
+                scanTargetIp?.let { hintIp ->
+                    probeDirectIpReachability(hintIp) { reachableIp ->
+                        if (selectedItems.isNotEmpty()) {
+                            sendSelectedFilesToPeer(reachableIp)
+                        }
+                    }
+                }
                 mainHandler.postDelayed({
-                    if (scanTargetName == targetName && !isFinishing && !isDestroyed) {
+                    if ((scanTargetName == targetName || scanTargetMac == macHint) && !isFinishing && !isDestroyed) {
                         scanTargetName = null
+                        scanTargetMac = null
+                        scanTargetIp = null
                         updateStatus(tr("Receiver not found. Make sure it pressed Receive, then pick it from the radar"))
                     }
                 }, 30_000L)
             }
         } else if (raw.trim().matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+"))) {
-            connectedPeerIp = raw.trim()
-            updateStatus("IP set: ${raw.trim()}")
+            val ip = raw.trim()
+            if (isSelfIp(ip)) {
+                updateStatus("Scanned own IP — scan the receiver's QR code")
+                return
+            }
+            connectedPeerIp = ip
+            updateStatus("IP set: $ip")
             if (!isReceiverRole && !p2pGroupFormed) discoverPeers()
         } else {
             updateStatus(tr("Unknown QR code"))
@@ -2368,7 +2397,6 @@ class MainActivity : AppCompatActivity() {
                     WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
                         if (hasWifiDirectPermissions()) {
                             wifiP2pManager?.requestPeers(p2pChannel) { peerList ->
-                                // ተቀባይ ሌሎች ስልኮችን በራዳሩ ላይ አያሳይም
                                 if (isReceiverRole) {
                                     peers.clear()
                                     peerAdapter.clear()
@@ -2380,7 +2408,6 @@ class MainActivity : AppCompatActivity() {
                                 peerAdapter.clear()
                                 peerAdapter.addAll(peers.map { "${it.deviceName} (${it.deviceAddress})" })
                                 peerAdapter.notifyDataSetChanged()
-                                // አዲስ፦ ከQR የተቃኘው ስም ያለው መሣሪያ ሲገኝ ወዲያው ያገናኛል
                                 tryConnectScannedTarget()
                             }
                         }
@@ -2390,7 +2417,9 @@ class MainActivity : AppCompatActivity() {
                         wifiP2pManager?.requestConnectionInfo(p2pChannel) { info: WifiP2pInfo? ->
                             if (info != null && info.groupFormed) {
                                 p2pGroupFormed = true
-                                // ግንኙነት ተፈጥሯል፤ ፍለጋውን አቁም (ፍጥነት እንዳይቀንስ)
+                                scanTargetName = null
+                                scanTargetMac = null
+                                scanTargetIp = null
                                 try {
                                     wifiP2pManager?.stopPeerDiscovery(p2pChannel, null)
                                 } catch (_: Exception) {
@@ -2399,9 +2428,7 @@ class MainActivity : AppCompatActivity() {
                                 val ownerIp = info.groupOwnerAddress?.hostAddress
                                 if (!isGroupOwner && !ownerIp.isNullOrBlank()) {
                                     connectedPeerIp = ownerIp
-                                    // ባለቤቱ ስልክ የእኔን IP እንዲያውቅ "ሰላም" እልካለሁ
                                     sendHello(ownerIp)
-                                    // ላኪ ከሆንኩ ፋይሎቹን በራስ-ሰር እልካለሁ
                                     autoSendIfPending(ownerIp)
                                 }
                                 generateRealDeviceQr()
@@ -2409,9 +2436,7 @@ class MainActivity : AppCompatActivity() {
                                 toggleConnectionPanel(show = false)
                                 updateStatus(tr("Connected! Ready to send or receive."))
                             } else {
-                                // ግንኙነቱ ተቋርጧል፤ ተቀባይ ከሆንኩ እንደገና እንዲታይ አደርጋለሁ
                                 p2pGroupFormed = false
-                                // ያረጀ የWi-Fi Direct IP እንዳይቀር እናጸዳለን
                                 if (connectedPeerIp?.startsWith("192.168.49.") == true) {
                                     connectedPeerIp = null
                                 }
@@ -2422,12 +2447,12 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    // አዲስ፦ የዚህ ስልክ Wi-Fi Direct ስም ሲታወቅ QR እንደገና ይሠራል
                     WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
                         @Suppress("DEPRECATION")
                         val dev = intent.getParcelableExtra<WifiP2pDevice>(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
-                        if (dev != null && dev.deviceName.isNotBlank()) {
-                            thisDeviceName = dev.deviceName
+                        if (dev != null) {
+                            if (dev.deviceName.isNotBlank()) thisDeviceName = dev.deviceName
+                            if (!dev.deviceAddress.isNullOrBlank()) thisDeviceMac = dev.deviceAddress
                             generateRealDeviceQr()
                         }
                     }
@@ -2443,7 +2468,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ትንሽ "ሰላም" መልእክት (ፋይል ቁጥር 0)፤ ባለቤቱ የደንበኛውን IP እንዲያውቅ
     private fun sendHello(ip: String) {
         ioExecutor.execute {
             repeat(4) {
@@ -2465,18 +2489,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ተቀባይ፦ ራሱን ለሌሎች እንዲታይ ያደርጋል፤ ዝርዝር አያሳይም
     private fun startReceiveBroadcastMode() {
         isReceiverRole = true
         pendingAutoSend.set(false)
         scanTargetName = null
+        scanTargetMac = null
+        scanTargetIp = null
 
-        // ራዳሩን መደበቅ እና የድሮውን ዝርዝር ማጽዳት
         peers.clear()
         peerAdapter.clear()
         peerAdapter.notifyDataSetChanged()
         lvPeers.visibility = View.GONE
 
+        generateRealDeviceQr()
         startReceiveServerIfNeeded()
 
         btnReceive.text = tr("RECEIVING ✓")
@@ -2484,7 +2509,6 @@ class MainActivity : AppCompatActivity() {
 
         mainHandler.removeCallbacks(receiverKeepAlive)
         if (p2pGroupFormed) {
-            // ቀድሞ ተገናኝተናል፤ መፈለግ አያስፈልግም (ፍጥነት እንዳይቀንስ)
             toggleConnectionPanel(show = false)
             updateStatus(tr("Connected — ready to receive. Accept/Decline prompt will appear when files arrive"))
         } else {
@@ -2495,7 +2519,6 @@ class MainActivity : AppCompatActivity() {
         mainHandler.postDelayed(receiverKeepAlive, 45_000L)
     }
 
-    // ተቀባይ ከነበረ ስልክ ላይ Send ሲነካ ሚናውን ወደ ላኪ ይቀይራል (እንደገና መፈለግ ሳያስፈልግ)
     private fun switchToSenderRole() {
         isReceiverRole = false
         mainHandler.removeCallbacks(receiverKeepAlive)
@@ -2542,14 +2565,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ላኪ፦ አካባቢ ያሉ ተቀባዮችን በራዳር (lvPeers) ላይ ይፈልጋል
     private fun startSenderRadarScan() {
         isReceiverRole = false
         mainHandler.removeCallbacks(receiverKeepAlive)
         resetReceiveButton()
 
         if (p2pGroupFormed) {
-            // ቀድሞ ተገናኝተናል፤ እንደገና መፈለግ ፍጥነትን ይቀንሳል
             toggleConnectionPanel(show = false)
             updateStatus(tr("Already connected — tap SEND to send files"))
             return
@@ -2564,7 +2585,6 @@ class MainActivity : AppCompatActivity() {
         receiveDefaultBg?.constantState?.newDrawable()?.let { btnReceive.background = it }
     }
 
-    // የላኪው IP በዚህ ስልክ የWi-Fi Direct (p2p) በይነገጽ ንዑስ አውታረ መረብ ውስጥ መሆኑን ያረጋግጣል
     private fun isFromWifiDirectGroup(ip: String): Boolean {
         try {
             val remote = java.net.InetAddress.getByName(ip)
@@ -2584,7 +2604,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            // የp2p በይነገጽ ማግኘት ካልተቻለ (አንዳንድ ስልኮች)፣ መደበኛውን የWi-Fi Direct ክልል ብቻ እንቀበላለን
             return !foundP2pInterface && ip.startsWith("192.168.49.")
         } catch (_: Exception) {
             return false
@@ -2604,7 +2623,6 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    // የራሱን IP (Loopback / Self-send) ለመለየት
     private fun getLocalIpv4Addresses(): Set<String> {
         val result = mutableSetOf("127.0.0.1", "0.0.0.0")
         try {
@@ -2629,13 +2647,10 @@ class MainActivity : AppCompatActivity() {
         return getLocalIpv4Addresses().contains(clean)
     }
 
-    // ላኪ ተቀባይን ከነካ በኋላ ግንኙነቱ ሲፈጠር የተመረጡትን ፋይሎች በራስ-ሰር ይልካል
-    // (ተቀባዩ ስልክ ላይ ወዲያው Accept / Decline መስኮት ይመጣል — requestUserReceiveApproval)
     private fun autoSendIfPending(ip: String) {
         if (isReceiverRole) return
         if (!pendingAutoSend.compareAndSet(true, false)) return
         runOnUiThread {
-            // ኔትወርኩ እንዲረጋጋ ትንሽ ቆይተን እንልካለን
             mainHandler.postDelayed({
                 if (isFinishing || isDestroyed) return@postDelayed
                 if (selectedItems.isEmpty()) {
@@ -2654,7 +2669,6 @@ class MainActivity : AppCompatActivity() {
             requestNeededPermissions()
             return
         }
-        // ማስተላለፍ በሂደት ላይ ሳለ ፍለጋ አይጀምርም (ፍጥነት እንዳይቀንስ)
         if (activeTransfers.get() > 0) return
         wifiP2pManager?.discoverPeers(p2pChannel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
@@ -2670,7 +2684,6 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    // ፍጥነት፦ 5GHz Wi-Fi Direct ይጠይቃል (አንድሮይድ 10+)፤ ካልተሳካ መደበኛውን ይሞክራል
     @SuppressLint("MissingPermission")
     private fun connectToPeer(device: WifiP2pDevice, prefer5Ghz: Boolean = true) {
         if (!hasWifiDirectPermissions()) {
@@ -2691,7 +2704,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
         }
-        // መገናኘቱን የጀመረው ስልክ ባለቤት (Group Owner) እንዲሆን፤ 5GHz የሚሠራው በባለቤቱ ነው
         config.groupOwnerIntent = 15
 
         wifiP2pManager?.connect(p2pChannel, config, object : WifiP2pManager.ActionListener {
@@ -2710,8 +2722,6 @@ class MainActivity : AppCompatActivity() {
             }
         })
     }
-
-    // ===== መቀበል =====
 
     private fun startReceiveServerIfNeeded() {
         if (!serverRunning.compareAndSet(false, true)) return
@@ -2743,15 +2753,11 @@ class MainActivity : AppCompatActivity() {
 
                             val fileCount = input.readInt()
 
-                            // "ሰላም" መልእክት፦ የሌላው ስልክ IP ተመዘገበ
                             if (fileCount == 0) {
-                                // ደህንነት፦ "ሰላም" ከWi-Fi Direct ቡድን (p2p) ውስጥ ካለ መሣሪያ ብቻ ይቀበላል።
-                                // ሌላ ማንኛውም መሣሪያ የ connectedPeerIp ን እንዳይቀይር ወይም ፋይሎችን ወደ ራሱ እንዳይጠልፍ።
                                 if (remoteIp != "127.0.0.1" && remoteIp != "Unknown" &&
                                     isFromWifiDirectGroup(remoteIp)
                                 ) {
                                     connectedPeerIp = remoteIp
-                                    // እኔ ላኪ እና ባለቤት (Group Owner) ከሆንኩ፣ የተቀባዩ IP አሁን ታወቀ → በራስ-ሰር ላክ
                                     autoSendIfPending(remoteIp)
                                     updateStatus("Peer connected: $remoteIp — ready to send or receive")
                                 }
@@ -2764,7 +2770,6 @@ class MainActivity : AppCompatActivity() {
                                 throw IOException("Invalid file batch count: $fileCount")
                             }
 
-                            // አዲስ፦ ላኪው የፋይሎቹን መግለጫ (manifest) መጀመሪያ ይልካል (ለዝውውር መቀጠል)
                             val manifest = ArrayList<ManifestEntry>(fileCount)
                             repeat(fileCount) {
                                 manifest.add(
@@ -2775,7 +2780,6 @@ class MainActivity : AppCompatActivity() {
                             val accepted = requestUserReceiveApproval(remoteIp, fileCount)
                             output.writeBoolean(accepted)
 
-                            // አዲስ፦ ለእያንዳንዱ ፋይል ቀድሞ የደረሰውን የባይት መጠን (offset) ለላኪው እንመልሳለን
                             val offsets = LongArray(fileCount)
                             if (accepted) {
                                 for (i in 0 until fileCount) {
@@ -2829,7 +2833,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // አንድ ሙሉ የመቀበል ቡድን (ብዙ ፋይሎች)
     private fun receiveBatch(
         input: DataInputStream,
         output: DataOutputStream,
@@ -2925,8 +2928,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // አንድ ፋይል በፍሬሞች መቀበል። ያልተሟላው በ partial ፋይል ውስጥ ይቆያል (ግንኙነት ቢቋረጥ)።
-    // ተጠቃሚው ከሰረዘ partial ይጠፋል። ሲጠናቀቅ ወደ Downloads/ZenderX ይገለበጣል።
     private fun receiveOneFile(
         input: DataInputStream,
         output: DataOutputStream,
@@ -2941,7 +2942,6 @@ class MainActivity : AppCompatActivity() {
         val part = partialFile(key)
         var partOut: OutputStream? = null
         if (!discard) {
-            // offset > 0 ከሆነ ከፋይሉ መጨረሻ ይቀጥላል፤ ካልሆነ ከባዶ
             partOut = BufferedOutputStream(FileOutputStream(part, offset > 0L), streamBufferSize)
         }
         val buffer = ByteArray(frameSize)
@@ -2956,7 +2956,6 @@ class MainActivity : AppCompatActivity() {
                     discard = true
                 }
                 if (discard) {
-                    // ለላኪው ማቋረጡን አሳውቅ (አንድ ጊዜ)
                     if (batch.cancelAll) {
                         if (!batch.cancelAllSignaled) {
                             batch.cancelAllSignaled = true
@@ -2969,7 +2968,6 @@ class MainActivity : AppCompatActivity() {
                         output.writeInt(index)
                         output.flush()
                     }
-                    // ተጠቃሚው ሰርዟል፤ partial አያስፈልግም
                     try {
                         partOut?.close()
                     } catch (_: Exception) {
@@ -2998,7 +2996,6 @@ class MainActivity : AppCompatActivity() {
                 if (now - lastUi >= 200_000_000L) {
                     lastUi = now
                     val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
-                    // ፍጥነት የሚሰላው በዚህ ክፍለ ጊዜ በተቀበለው ባይት ብቻ ነው
                     val speedMb = ((received - offset).toDouble() / (1024.0 * 1024.0)) / elapsedSec
                     val frac = if (entry.totalBytes > 0L) received.toDouble() / entry.totalBytes.toDouble() else 1.0
                     val pct = (((index.toDouble() + frac) * 100.0) / totalFiles.coerceAtLeast(1).toDouble())
@@ -3016,7 +3013,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } catch (ex: Exception) {
-            // ግንኙነት ተቋርጧል፦ የደረሰውን በ partial ውስጥ አስቀምጠን እንዘጋለን (ለቀጣይ መቀጠል)
             try {
                 partOut?.flush()
                 partOut?.close()
@@ -3032,13 +3028,12 @@ class MainActivity : AppCompatActivity() {
                     p?.close()
                 } catch (_: Exception) {
                 }
-                part.delete() // የተበላሸ፤ ከባዶ ይጀምር
+                part.delete()
                 throw IOException("Incomplete file: ${entry.name} ($received / ${entry.totalBytes} bytes)")
             }
             p.flush()
             p.close()
 
-            // ከ partial ወደ Downloads/ZenderX መገልበጥ
             val pending = openPendingFile(entry.name, guessMimeType(entry.name))
             try {
                 FileInputStream(part).use { it.copyTo(pending.out, streamBufferSize) }
@@ -3063,7 +3058,6 @@ class MainActivity : AppCompatActivity() {
             return newBytes
         }
 
-        // ተቋርጧል (በላኪ ወይም በተቀባይ)፦ partial ይጠፋል
         try {
             partOut?.close()
         } catch (_: Exception) {
@@ -3221,8 +3215,6 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
-    // ===== መላክ =====
-
     private fun sendSelectedFilesToPeer(hostIp: String) {
         if (isSelfIp(hostIp)) {
             updateStatus("Self-send blocked: Connect to another phone first")
@@ -3240,7 +3232,6 @@ class MainActivity : AppCompatActivity() {
             beginTransferBoost()
             var entries: List<TransferEntry> = emptyList()
             try {
-                // መጠናቸው የታወቀ (ከ0 በላይ) ፋይሎች ብቻ ይላካሉ
                 val sizes = HashMap<String, Long>()
                 val toSend = selectedList.filter { item ->
                     val s = knownSize(item)
@@ -3299,7 +3290,6 @@ class MainActivity : AppCompatActivity() {
                     val inAck = DataInputStream(BufferedInputStream(socket.getInputStream()))
 
                     out.writeInt(created.size)
-                    // አዲስ፦ የፋይሎች መግለጫ (ስም፣ መጠን፣ መለያ ቁልፍ) ለዝውውር መቀጠል
                     for (e in created) {
                         val src = e.item ?: throw IllegalStateException("No source for ${e.name}")
                         out.writeUTF(e.name)
@@ -3324,10 +3314,8 @@ class MainActivity : AppCompatActivity() {
                         return@execute
                     }
 
-                    // አዲስ፦ ተቀባዩ ለእያንዳንዱ ፋይል ምን ያህል ባይት እንዳለው ይነግረናል
                     val offsets = LongArray(created.size) { inAck.readLong() }
 
-                    // ከተቀባዩ የሚመጡ የመሰረዝ ትዕዛዞችን የሚያዳምጥ ክር
                     socket.soTimeout = 0
                     val control = Thread {
                         try {
@@ -3366,7 +3354,6 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         entry.status = ST_ACTIVE
-                        // አዲስ፦ ተቀባዩ ካለው ባይት ጀምሮ እንልካለን
                         val startOffset = offsets[idx].let { if (it in 0 until total) it else 0L }
                         var sent = startOffset
                         entry.doneBytes = startOffset
@@ -3394,7 +3381,6 @@ class MainActivity : AppCompatActivity() {
                                 if (now - lastUi >= 200_000_000L) {
                                     lastUi = now
                                     val elapsedSec = ((now - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                    // ፍጥነት የሚሰላው በዚህ ክፍለ ጊዜ በተላከው ባይት ብቻ ነው
                                     val speedMb = ((sent - startOffset).toDouble() / (1024.0 * 1024.0)) / elapsedSec
                                     val frac = sent.toDouble() / total.toDouble()
                                     val pct = (((idx.toDouble() + frac) * 100.0) / safeCount).toInt().coerceIn(0, 100)
@@ -3423,7 +3409,6 @@ class MainActivity : AppCompatActivity() {
                             }
                             out.writeInt(FRAME_END)
                             out.flush()
-                            // አዲስ፦ የዚህን ፋይል አማካይ ፍጥነት (MB/s) አስልተን እናስቀምጣለን
                             val fileSecs = ((System.nanoTime() - startTime) / 1_000_000_000.0).coerceAtLeast(0.05)
                             entry.speedMbps = ((sent - startOffset).toDouble() / (1024.0 * 1024.0)) / fileSecs
                             entry.status = ST_DONE
@@ -3480,7 +3465,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ሙሉ በሙሉ የተላከ ፋይል ወደ SENT ታሪክ ይሄዳል
     private fun finishSentEntry(entry: TransferEntry) {
         liveSent.remove(entry)
         persistedSent.add(0, entry)
@@ -3546,7 +3530,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ሁሉንም በሂደት ላይ ያሉ ማስተላለፎች ማቋረጥ
     private fun cancelAllTransfers() {
         activeSendBatch?.cancelAll = true
         activeReceiveBatch?.cancelAll = true
@@ -3557,7 +3540,6 @@ class MainActivity : AppCompatActivity() {
         updateStatus(tr("Cancelling..."))
     }
 
-    // አንድ ፋይል ማቋረጥ
     private fun cancelEntry(e: TransferEntry) {
         if (e.status == ST_ACTIVE || e.status == ST_QUEUED) {
             e.cancelRequested = true
@@ -3571,8 +3553,6 @@ class MainActivity : AppCompatActivity() {
         liveReceived.remove(e)
         rebuildTransferRows()
     }
-
-    // ===== RECEIVED/SENT ረድፎች፦ መንካትና መጫን =====
 
     private fun onTransferRowClick(position: Int) {
         if (position !in transferRows.indices) return
@@ -3599,7 +3579,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // የተቀበለውን/የተላከውን ፋይል አይነት አይቶ በቀጥታ መክፈት
     private fun openTransferItem(item: ShareItem, outgoing: Boolean) {
         val lower = item.title.lowercase(Locale.US)
         when {
@@ -3617,7 +3596,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // SENT ፋይል ሲጫን፦ ዋናውን ፋይል የሚሰርዝ ምርጫ የለም (ደህንነት)
     private fun showSentItemDialog(item: ShareItem) {
         val isSelected = selectedItems.containsKey(itemKey(item))
         val selectLabel = if (isSelected) tr("Deselect") else tr("Select for Send")
@@ -3704,7 +3682,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(textCol)
         root.addView(play)
         root.addView(cancel)
-        // ✕ እና ▶ ሁልጊዜ ከሌሎች እይታዎች (progress bar ወዘተ) በላይ እንዲታዩ
         play.bringToFront()
         cancel.bringToFront()
 
@@ -3775,7 +3752,6 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     ""
                 }
-                // አዲስ፦ ፍጥነት ካለ ከመጠኑ አጠገብ ይታያል (ለምሳሌ 12.4 MB/s)
                 val speedText = if (e.speedMbps > 0.0) {
                     String.format(Locale.US, " • %.1f MB/s", e.speedMbps)
                 } else {
@@ -3801,8 +3777,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
-    // ===== የፋይል መጠንና ምንጭ =====
 
     private fun scheduleDashboardHide() {
         hideDashboardRunnable?.let { speedDashboardCard.removeCallbacks(it) }
@@ -3830,8 +3804,6 @@ class MainActivity : AppCompatActivity() {
         return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file_${System.currentTimeMillis()}" else cleaned
     }
 
-    // ===== ዝውውር መቀጠል (Resume) =====
-
     private fun partialDir(): File {
         val base = getExternalFilesDir("partial") ?: File(filesDir, "partial")
         if (!base.exists()) base.mkdirs()
@@ -3840,7 +3812,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun partialFile(key: String): File = File(partialDir(), "$key.part")
 
-    // ለአንድ ፋይል ቋሚ መለያ፤ ፋይሉ ከተቀየረ (መጠን/ጊዜ) መለያው ይቀየራል፤ ያኔ ከባዶ ይጀምራል
     private fun transferKey(item: ShareItem, name: String, size: Long): String {
         val mtime = item.filePath?.let { File(it).lastModified() } ?: 0L
         val raw = "$name|$size|$mtime"
@@ -3848,7 +3819,6 @@ class MainActivity : AppCompatActivity() {
         return digest.take(12).joinToString("") { "%02x".format(it) }
     }
 
-    // ተቀባይ፦ ለዚህ ፋይል ምን ያህል ባይት አለን?
     private fun resumeOffsetFor(m: ManifestEntry): Long {
         val part = partialFile(m.key)
         if (!part.exists()) return 0L
@@ -3861,7 +3831,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ከ7 ቀን በላይ የቆዩ ያልተሟሉ ፋይሎችን ማጽዳት
     private fun cleanOldPartials() {
         val cutoff = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
         try {
@@ -3885,7 +3854,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // የፋይሉ መጠን እውነተኛ ዋጋ (0 ከሆነ አይላክም)
     private fun knownSize(item: ShareItem): Long {
         item.filePath?.let { p ->
             val f = File(p)
@@ -3913,11 +3881,9 @@ class MainActivity : AppCompatActivity() {
             ?: throw IllegalStateException("Unable to open stream for ${item.title}")
     }
 
-    // ፍጥነት፦ ስክሪን እንዳይጠፋና Wi-Fi እንዳይዘገይ (WAKE_LOCK ከሌለ በጸጥታ ይዘለላል)
     @Suppress("DEPRECATION")
     private fun beginTransferBoost() {
         if (activeTransfers.incrementAndGet() == 1) {
-            // ፍጥነት፦ ማስተላለፍ ሲጀምር የሚሰራ ማንኛውንም ፍለጋ (scan) አቁም
             stopDiscoveryQuietly()
             runOnUiThread {
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -3952,13 +3918,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ===== ፈቃዶች =====
-
     private fun isGranted(permission: String): Boolean {
         return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
     }
 
-    // Wi-Fi Direct ለመጠቀም የሚያስፈልገው ብቻ (የፎቶ ፈቃድ ራዳሩን አይከለክልም)
     private fun hasWifiDirectPermissions(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             isGranted(Manifest.permission.NEARBY_WIFI_DEVICES)
@@ -3967,7 +3930,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ለአንድ ትር የሚያስፈልግ የሚዲያ ፈቃድ
     private fun mediaPermissionsFor(tab: String): List<String> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             when (tab) {
@@ -3989,7 +3951,6 @@ class MainActivity : AppCompatActivity() {
         val needed = mediaPermissionsFor(tab)
         if (needed.isEmpty()) return true
         if (needed.all { isGranted(it) }) return true
-        // አንድሮይድ 14፦ "የተመረጡ ፎቶዎች ብቻ" ከፊል መዳረሻ
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
             (tab == "PHOTO" || tab == "VIDEO") &&
             isGranted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
@@ -4066,9 +4027,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ===== ማስታወቂያ =====
-
-    // አዲስ፦ አስተማማኝ ቅድመ-መጫን፦ በአንድ ጊዜ አንድ ጥያቄ ብቻ፤ ቢከሽፍ ቢበዛ 3 ጊዜ (30፣ 60፣ 90 ሰከንድ) እንደገና ይሞክራል
     private fun loadInterstitialAd() {
         if (isLoadingInterstitial || interstitialAd != null) return
         isLoadingInterstitial = true
@@ -4098,14 +4056,9 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    // ማስተላለፍ ሲያልቅ፤ በ1 ደቂቃ ውስጥ ቢበዛ አንድ ጊዜ
-    // አዲስ፦ (1) የ"COMPLETE ✓" ውጤት ለተጠቃሚው ከታየ በኋላ (~1.2 ሰከንድ) ይታያል፣
-    // (2) መተግበሪያው ከፊት (foreground) ካልሆነ አይታይም (ማሳያ አይባክንም)፣
-    // (3) ከ55 ደቂቃ በላይ የቆየ ማስታወቂያ ጊዜው ስላለፈበት ተጥሎ አዲስ ይጫናል
     private fun showInterstitialIfReady() {
         if (isFinishing || isDestroyed || interstitialShowScheduled) return
         val now = System.currentTimeMillis()
-        // ማስታወቂያ ጣልቃ እንዳይገባ፦ በየ3ኛው ማስተላለፍ ብቻ፣ ቢያንስ በ3 ደቂቃ ልዩነት
         transferCompleteCount++
         if (transferCompleteCount % 3 != 0) return
         if (now - lastInterstitialTime < 3 * 60_000L) return
@@ -4177,7 +4130,6 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    // ዝርዝር (ሙዚቃ፣ ፋይሎች)፦ ለዘፈንና ለቪዲዮ ▶ ቁልፍ አለው
     private inner class ShareItemAdapter(
         ctx: Context,
         private val items: List<ShareItem>
@@ -4209,7 +4161,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // RECEIVED/SENT ዝርዝር፦ በቀጥታ ሂደት፣ መጠን፣ መቶኛና ✕ ማቋረጫ
     private inner class TransferAdapter(
         ctx: Context,
         private val rows: List<TransferEntry>
@@ -4224,7 +4175,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ሳጥን ረድፍ (ፎቶ፣ ቪዲዮ፣ አፕ)፦ ድንክዬ ምስል + ✓ ምልክት + ለቪዲዮ ▶
     private inner class MediaGridAdapter(
         ctx: Context,
         private val items: List<ShareItem>
@@ -4239,7 +4189,6 @@ class MainActivity : AppCompatActivity() {
 
             holder.root.layoutParams = AbsListView.LayoutParams(size, size)
 
-            // አፕ፦ አዶ በመሃል፤ ፎቶ/ቪዲዮ፦ ሙሉ ምስል
             if (item.isApp) {
                 holder.image.scaleType = ImageView.ScaleType.FIT_CENTER
                 holder.image.setPadding(dp(16), dp(16), dp(16), dp(26))
@@ -4265,7 +4214,6 @@ class MainActivity : AppCompatActivity() {
             holder.play.visibility = if (isVideoItem(item)) View.VISIBLE else View.GONE
             holder.glyph.visibility = View.GONE
 
-            // ድንክዬ ምስል፦ ከማስቀመጫ ወይም ከበስተጀርባ መጫን
             holder.image.tag = key
             val cached = thumbCache.get(key)
             if (cached != null) {
