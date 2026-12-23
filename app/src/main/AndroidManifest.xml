@@ -43,7 +43,7 @@
 
     <application
         android:allowBackup="true"
-        android:icon="@drawable/1798016787069"
+        android:icon="@drawable/logo_zenderx1798016787069"
         android:label="ZenderX"
         android:supportsRtl="true"
         android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
