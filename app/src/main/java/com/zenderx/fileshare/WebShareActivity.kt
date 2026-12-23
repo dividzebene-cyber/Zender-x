@@ -215,11 +215,12 @@ class WebShareActivity : AppCompatActivity() {
         System.setProperty("java.io.tmpdir", cacheDir.absolutePath)
 
         val pin = String.format(Locale.US, "%04d", SecureRandom().nextInt(10000))
+        val sharedItems = WebShareHolder.items.toList()
         var started: WebShareServer? = null
         var usedPort = 0
         for (port in 8080..8090) {
             val s = WebShareServer(
-                applicationContext, port, WebShareHolder.items, pin, Lang.amharic,
+                applicationContext, port, sharedItems, pin, Lang.amharic,
                 { msg -> runOnUiThread { if (!isFinishing && !isDestroyed) tvStatus.text = msg } },
                 { text -> onTextFromWeb(text) }
             )
@@ -243,7 +244,7 @@ class WebShareActivity : AppCompatActivity() {
         tvUrl.text = url
         tvPin.text = pin
         showQr(url)
-        val shared = WebShareHolder.items.size
+        val shared = sharedItems.size
         tvStatus.text = if (shared > 0) {
             trf("Ready • %d file(s) available to download", shared)
         } else {
@@ -318,15 +319,16 @@ class WebShareActivity : AppCompatActivity() {
         }
     }
 
-    // የስልኩ Wi-Fi ወይም Hotspot IP (የሞባይል ዳታ እና Wi-Fi Direct በይነገጾች አይመረጡም)
+    // የስልኩ Wi-Fi ወይም Hotspot IP (የሞባይል ዳታ ይዘለላል፤ Wi-Fi Direct / Hotspot ይደገፋል)
     private fun findLocalIp(): String? {
-        var fallback: String? = null
+        var p2pOrHotspotFallback: String? = null
+        var privateFallback: String? = null
         try {
             val ifs = NetworkInterface.getNetworkInterfaces() ?: return null
             for (nif in Collections.list(ifs)) {
                 if (!nif.isUp || nif.isLoopback) continue
                 val n = nif.name.lowercase(Locale.US)
-                if (n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("p2p") ||
+                if (n.startsWith("rmnet") || n.startsWith("ccmni") ||
                     n.startsWith("dummy") || n.startsWith("tun")
                 ) {
                     continue
@@ -337,14 +339,16 @@ class WebShareActivity : AppCompatActivity() {
                     if (n.startsWith("wlan") || n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("eth")) {
                         return ip
                     }
-                    if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
-                        if (fallback == null) fallback = ip
+                    if (n.startsWith("p2p") || ip.startsWith("192.168.49.")) {
+                        if (p2pOrHotspotFallback == null) p2pOrHotspotFallback = ip
+                    } else if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                        if (privateFallback == null) privateFallback = ip
                     }
                 }
             }
         } catch (_: Exception) {
         }
-        return fallback
+        return p2pOrHotspotFallback ?: privateFallback
     }
 
     override fun onDestroy() {
