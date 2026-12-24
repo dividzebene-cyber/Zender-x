@@ -3,6 +3,8 @@ package com.zenderx.fileshare
 import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -14,6 +16,7 @@ import android.text.InputFilter
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -75,7 +78,23 @@ class VaultActivity : AppCompatActivity() {
             setPadding(dp(20), dp(24), dp(20), dp(24))
         }
         setContentView(root)
-        if (VaultStore.hasPin(this)) showLock() else showSetPin()
+        if (VaultStore.hasPin(this) || hasPattern()) showLock() else showSetPin()
+    }
+
+    private fun vaultPrefs() = getSharedPreferences("zenderx_vault_pattern", MODE_PRIVATE)
+    private fun hasPattern(): Boolean = vaultPrefs().contains("pattern_hash")
+    private fun savePattern(pattern: String) {
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(pattern.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        vaultPrefs().edit().putString("pattern_hash", hash).apply()
+    }
+    private fun verifyPattern(pattern: String): Boolean {
+        val saved = vaultPrefs().getString("pattern_hash", null) ?: return false
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(pattern.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        return saved == hash
     }
 
     override fun onStart() {
@@ -195,6 +214,131 @@ class VaultActivity : AppCompatActivity() {
         })
         if (canBiometric()) {
             root.addView(button(tr("Use fingerprint"), "#334155") { promptBiometric() })
+        }
+        if (hasPattern()) {
+            root.addView(button(tr("Use pattern"), "#1E293B") { showPatternLock(err) })
+        }
+        root.addView(button(tr("Set / Change Pattern"), "#0F766E") { showSetPattern() })
+    }
+
+    private fun showSetPattern() {
+        root.removeAllViews()
+        val status = label(tr("Draw a pattern connecting at least 4 dots"))
+        val pad = PatternPadView(this) { pattern ->
+            if (pattern.length < 4) {
+                status.text = tr("Connect at least 4 dots")
+            } else {
+                savePattern(pattern)
+                Toast.makeText(this, tr("Pattern saved"), Toast.LENGTH_SHORT).show()
+                showList()
+            }
+        }
+        root.addView(title("✳ " + tr("Set Pattern")))
+        root.addView(status)
+        root.addView(pad, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)))
+        root.addView(button(tr("Back"), "#334155") { showLock() })
+    }
+
+    private fun showPatternLock(errView: TextView) {
+        root.removeAllViews()
+        val status = label(tr("Draw your pattern to unlock"))
+        val pad = PatternPadView(this) { pattern ->
+            if (verifyPattern(pattern)) {
+                failCount = 0
+                showList()
+            } else {
+                failCount++
+                status.text = tr("Wrong pattern")
+                errView.text = tr("Wrong pattern")
+            }
+        }
+        root.addView(title("✳ " + tr("Pattern Unlock")))
+        root.addView(status)
+        root.addView(pad, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)))
+        root.addView(button(tr("Use PIN / Fingerprint"), "#334155") { showLock() })
+    }
+
+    private class PatternPadView(
+        context: android.content.Context,
+        private val onComplete: (String) -> Unit
+    ) : View(context) {
+        private val dots = Array(9) { i ->
+            val col = i % 3
+            val row = i / 3
+            Pair(col, row)
+        }
+        private val selected = mutableListOf<Int>()
+        private var currentX = -1f
+        private var currentY = -1f
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#34D399") }
+        private val idlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#64748B") }
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#10B981")
+            strokeWidth = 10f
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        private fun dotCenter(index: Int): Pair<Float, Float> {
+            val (col, row) = dots[index]
+            val cellW = width / 3f
+            val cellH = height / 3f
+            return Pair(cellW * (col + 0.5f), cellH * (row + 0.5f))
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            super.onDraw(canvas)
+            if (width == 0 || height == 0) return
+            if (selected.isNotEmpty()) {
+                val path = Path()
+                val (sx, sy) = dotCenter(selected.first())
+                path.moveTo(sx, sy)
+                for (i in 1 until selected.size) {
+                    val (px, py) = dotCenter(selected[i])
+                    path.lineTo(px, py)
+                }
+                if (currentX >= 0f && currentY >= 0f) {
+                    path.lineTo(currentX, currentY)
+                }
+                canvas.drawPath(path, linePaint)
+            }
+            for (i in 0 until 9) {
+                val (cx, cy) = dotCenter(i)
+                val isSel = selected.contains(i)
+                canvas.drawCircle(cx, cy, if (isSel) 26f else 18f, if (isSel) dotPaint else idlePaint)
+            }
+        }
+
+        @Suppress("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            currentX = event.x
+            currentY = event.y
+            val radius = (minOf(width, height) / 7f).coerceAtLeast(48f)
+            for (i in 0 until 9) {
+                val (cx, cy) = dotCenter(i)
+                val dx = event.x - cx
+                val dy = event.y - cy
+                if (dx * dx + dy * dy <= radius * radius && !selected.contains(i)) {
+                    selected.add(i)
+                }
+            }
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    selected.clear()
+                    invalidate()
+                }
+                MotionEvent.ACTION_MOVE -> invalidate()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val code = selected.joinToString("-")
+                    currentX = -1f
+                    currentY = -1f
+                    selected.clear()
+                    invalidate()
+                    if (code.isNotEmpty()) onComplete(code)
+                }
+            }
+            return true
         }
     }
 
