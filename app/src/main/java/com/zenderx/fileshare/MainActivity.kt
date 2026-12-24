@@ -225,7 +225,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnCancelAll: Button
     private lateinit var btnSelectAllToggle: Button
     private lateinit var btnPickDocumentFiles: Button
-
+    private lateinit var btnOpenVault: Button
     private lateinit var gridItems: GridView
     private lateinit var gridAdapter: MediaGridAdapter
 
@@ -588,9 +588,25 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { openWebShare() }
         }
 
+        btnOpenVault = Button(this).apply {
+            text = "🔒 Vault"
+            textSize = 11f
+            setBackgroundColor(Color.parseColor("#B45309"))
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { openVault() }
+        }
+
         selectionBar.addView(tvHint)
         selectionBar.addView(btnPickDocumentFiles)
         selectionBar.addView(btnWebShare)
+        selectionBar.addView(btnOpenVault)
         selectionBar.addView(btnSelectAllToggle)
 
         speedDashboardCard = LinearLayout(this).apply {
@@ -1226,7 +1242,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnTransferCenter.setOnClickListener {
-            showSendReceiveChooserDialog()
+            openVault()
         }
 
         btnSend.setOnClickListener {
